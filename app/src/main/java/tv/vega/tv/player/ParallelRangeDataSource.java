@@ -25,59 +25,42 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Plays a large progressive HTTP file over parallel range requests, but only
- * after one connection has been measured to be too slow.
+ * Plays every progressive HTTP video over parallel range requests.
  *
- * <p>An 80+ GB 4K remux averages about 90 Mbps and peaks well above it. A host
- * that shapes each connection can leave one request below that rate even when
- * the link itself has headroom, and the player then drains its forward buffer
- * and stalls. This source therefore starts every open as one normal request,
- * measures how fast that request actually delivers bytes, and switches to
- * ordered chunks on up to four sockets only when the measured rate is below
- * the fixed "too slow for video" floor.
+ * <p>Parallel delivery is unconditional: a 90 Mbps remux, a 300 MB episode and
+ * a 40 MB short all start on ordered chunks across up to four sockets, and the
+ * server's single-connection speed is never a reason to stay serial. A host
+ * that shapes one connection can no longer leave the player below the film's
+ * bitrate; the host itself decides the aggregate, so the source does not guess
+ * it from one socket.
  *
- * <p>The absolute floor is deliberately low (1.5 MB/s, the same value the
- * official client uses): below it no video bitrate can be sustained at all.
- * That floor alone misses the common case where one socket delivers 5 MB/s
- * while the film needs 11 MB/s, so the load control also publishes the
- * selected video+audio bitrate and the source treats one connection as too
- * slow when it cannot deliver that bitrate with 25% headroom. A genuinely
- * healthy connection measures its link speed during refill bursts, not the
- * film's consumption rate, so it stays above the line; when the container
- * declares no bitrate the absolute floor still applies.
- *
- * <p>The decision is still conservative. A fast start is not treated as proof:
- * the measurement runs in 1.5-second / 1-MB windows for as long as the open
- * stays on one connection, so a connection that starts fast and is then shaped
- * still triggers a switch. A real playback stall with less than 2 s buffered is
- * even stronger evidence: it switches at once instead of waiting for a window
- * that the burst before the stall could flatter. A switch always happens at
- * the exact byte the player has reached, so nothing is downloaded twice and no
- * data is lost.
- *
- * <p>Once chunks are running, the source measures their aggregate delivery
- * rate. If parallel requests do not beat the single request by a real margin,
- * the URL is remembered as single for the rest of the session instead of
- * wasting sockets on a host that caps the whole client. A URL that did benefit
- * is remembered as parallel, so a later seek engages at once rather than
- * paying the measurement again.
+ * <p>The first open still makes one normal request. It is the only way to learn
+ * the file's size and whether the server honours byte ranges, and it remains
+ * the fallback stream. As soon as that response proves ranges (a 206, or
+ * {@code Accept-Ranges: bytes} validated by the first chunk), the source
+ * switches at the exact byte the player has reached: nothing is downloaded
+ * twice and no data is lost. Later seeks on the same URL skip that request and
+ * engage the chunks from the remembered size at once.
  *
  * <p>The single request, the range probe and every fallback use the caller's
- * normal header-aware factory. Chunks use a second factory built on an
- * HTTP/1.1-only client: concurrent requests to the same host then occupy
- * separate sockets instead of being multiplexed onto one HTTP/2 connection,
- * which is the whole point of parallel range downloading.
+ * normal header-aware factory, wrapped in {@link RangeFallbackDataSource} so a
+ * server that refuses a large unbounded GET with 403 is retried as bounded
+ * ranges. Chunks use a second factory built on an HTTP/1.1-only client:
+ * concurrent requests to the same host then occupy separate sockets instead of
+ * being multiplexed onto one HTTP/2 connection, which is the whole point of
+ * parallel range downloading.
  *
- * <p>Any open that still has at least {@link #MIN_PARALLEL_BYTES} left to
- * stream is measured and may switch, not just multi-gigabyte files: a 300 MB
- * episode on a throttled host stalls the same way an 80 GB remux does. A
- * connection that delivers the bitrate it needs stays
- * single. Small HLS segments, subtitles, playlists and
- * the bounded 64 KB Matroska probes stay single-request. A URL that already
- * benefited engages at once on later seeks. A 429 or 503 permanently lowers
- * the connection count for that host. A server that ignores a range is marked
- * unsuitable and the open falls back to one request. Query strings are never
- * logged.
+ * <p>Only Media3's progressive pipeline carries the two flags this source
+ * requires, so HLS/DASH requests -- playlists, keys and both full and
+ * byte-range segments -- and the Matroska cue probes stay on one request:
+ * they are not films, and chunking a few-second segment only adds requests.
+ * A side-loaded subtitle is loaded by {@code SingleSampleMediaSource}, which
+ * sets only {@code FLAG_ALLOW_GZIP}, so it stays on one request too. A 429 or
+ * 503 lowers the connection count for that host. A server that ignores a range
+ * is marked unsuitable and the open falls back to one request. A URL that
+ * refuses parallel chunks with a 403 falls back to one bounded stream and is
+ * not retried in parallel for the rest of the session; a new video has a new
+ * URL and starts parallel again. Query strings are never logged.
  */
 public final class ParallelRangeDataSource implements DataSource {
     private static final String TAG = "VegaParallelStream";
@@ -85,41 +68,12 @@ public final class ParallelRangeDataSource implements DataSource {
     static final int MAX_CONNECTIONS = 4;
 
     /**
-     * A measurement window needs this much blocked time and this many
-     * delivered bytes. 1.5 s is long enough to leave TCP slow start behind and
-     * short enough to switch before a draining buffer empties.
+     * Chunk sizing. These values shape the pipeline; they never decide whether
+     * a video is parallelised. The first chunk is small so playback starts
+     * quickly, then the chunks grow to the cap.
      */
-    private static final long MEASURE_MIN_NANOS = 1_500_000_000L;
-    private static final long MEASURE_MIN_BYTES = 1024L * 1024L;
-    /**
-     * The absolute floor: below this, one connection cannot sustain any video
-     * bitrate, whatever the film. The bitrate-aware threshold above it is what
-     * catches a connection that is faster than this but still slower than the
-     * film.
-     */
-    private static final long SLOW_BYTES_PER_SECOND = 1_500_000L;
-    /**
-     * Headroom over the film's own bitrate. A connection that merely equals
-     * the bitrate has no cushion for jitter, and its buffer fills too slowly
-     * to survive a hiccup.
-     */
-    private static final long SLOW_HEADROOM_PERCENT = 125L;
-    /**
-     * A stall switch still wants a rate for the gain check, but it must not
-     * wait for a full window while playback is stopped.
-     */
-    private static final long STARVATION_MIN_NANOS = 250_000_000L;
-    private static final long STARVATION_MIN_BYTES = 256L * 1024L;
-
     private static final int FIRST_CHUNK_BYTES = 1024 * 1024;
     private static final int MAX_CHUNK_BYTES = 8 * 1024 * 1024;
-    /**
-     * The smallest amount of a file left to stream that is worth parallelising.
-     * Any video above it is measured -- a 300 MB episode and an 80 GB remux get
-     * the same treatment -- while small HLS segments, sidecars, playlists and
-     * the bounded cue probes stay single-request.
-     */
-    private static final long MIN_PARALLEL_BYTES = 16L * 1024L * 1024L;
     /** Until the player has read this much from an open, only two chunks run. */
     private static final long CONFIRM_PLAYBACK_BYTES = 512L * 1024L;
     private static final int READ_BUFFER_BYTES = 64 * 1024;
@@ -129,10 +83,21 @@ public final class ParallelRangeDataSource implements DataSource {
     private static final long RATE_LIMIT_BURST_MS = 3000L;
     private static final int MAX_REOPEN_ATTEMPTS = 4;
 
-    /** Parallel chunks must beat the single request by at least 15%. */
-    private static final long VERIFY_MIN_NANOS = 2_000_000_000L;
-    private static final long VERIFY_MIN_BYTES = 16L * 1024L * 1024L;
-    private static final long VERIFY_MIN_GAIN_PERCENT = 115L;
+    /**
+     * The two flags Media3's progressive pipeline always sets on its media
+     * request ({@code ProgressiveMediaPeriod$ExtractingLoadable} in 1.4.1
+     * calls {@code DataSpec.Builder.setFlags(6)}).
+     *
+     * <p>They are the only reliable way to tell a progressive film from an HLS
+     * or DASH request at the DataSource layer. HLS sets 0, 1 or 8 and DASH
+     * sets 0 or 8 -- never both of these -- so a full segment, a playlist or a
+     * key is excluded whatever its length. Requiring both keeps the chunk
+     * engine on real videos without a size floor that would leave small films
+     * serial.
+     */
+    private static final int PROGRESSIVE_FLAGS =
+            DataSpec.FLAG_DONT_CACHE_IF_LENGTH_UNKNOWN
+                    | DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION;
 
     /**
      * Chunk buffers sit on top of the player's own forward buffer, so the
@@ -166,9 +131,9 @@ public final class ParallelRangeDataSource implements DataSource {
     private static volatile String diagnostics = "one connection";
 
     /**
-     * The mode, measured rate and reason from the most recent playback, e.g.
-     * {@code "parallel 4x - 21.4 MB/s (single 6.2)"} or
-     * {@code "single - server ignores ranges"}. Best-effort diagnostics only.
+     * The mode and reason from the most recent playback, e.g.
+     * {@code "parallel 4x"} or {@code "single - server ignores ranges"}.
+     * Best-effort diagnostics only.
      */
     public static String diagnostics() {
         return diagnostics;
@@ -183,10 +148,12 @@ public final class ParallelRangeDataSource implements DataSource {
         /** The server has answered a byte range with a 206 for this file. */
         volatile boolean rangeProven;
         volatile long totalLength = C.LENGTH_UNSET;
-        /** Parallel requests were measured to deliver more for this URL. */
-        volatile boolean parallelVerified;
-        /** Parallel requests were measured and did not help; stay single. */
-        volatile boolean parallelUnhelpful;
+        /**
+         * Parallel chunks were refused (403) or unusable for this URL. The URL
+         * stays on one stream; a different video has a different URL and is
+         * not affected.
+         */
+        volatile boolean parallelRefused;
         /** Avoids repeating the same log line on every seek within one file. */
         volatile String lastDecision = "";
     }
@@ -194,7 +161,6 @@ public final class ParallelRangeDataSource implements DataSource {
     private final DataSource.Factory singleFactory;
     private final DataSource.Factory chunkFactory;
     private final DataSource single;
-    private final BufferSignals signals;
     private final List<TransferListener> transferListeners = new ArrayList<>();
 
     @Nullable private DataSpec dataSpec;
@@ -207,22 +173,10 @@ public final class ParallelRangeDataSource implements DataSource {
     /** The first response's headers, kept after the single request is closed. */
     private Map<String, List<String>> responseHeaders = Collections.emptyMap();
 
-    // Measuring the single connection. Time is wall time spent inside read(),
-    // so a connection that is fast only while its socket buffer drains is not
-    // mistaken for a fast connection.
-    private boolean measuring;
-    private long measuredNanos;
-    private long measuredBytes;
-    private long lastSingleRate;
-    /** Stall count when this open began; only later stalls belong to it. */
-    private long seenStarvations;
-
     private ParallelRangeDataSource(
-            DataSource.Factory singleFactory, DataSource.Factory chunkFactory,
-            BufferSignals signals) {
+            DataSource.Factory singleFactory, DataSource.Factory chunkFactory) {
         this.singleFactory = singleFactory;
         this.chunkFactory = chunkFactory;
-        this.signals = signals;
         this.single = singleFactory.createDataSource();
     }
 
@@ -248,29 +202,25 @@ public final class ParallelRangeDataSource implements DataSource {
         endPosition = C.LENGTH_UNSET;
         totalLength = C.LENGTH_UNSET;
         responseHeaders = Collections.emptyMap();
-        measuring = false;
-        measuredNanos = 0;
-        measuredBytes = 0;
-        lastSingleRate = 0;
-        seenStarvations = signals.starvationCount.get();
 
         boolean eligible = suitable(dataSpec);
         UrlState state = eligible ? urlState(dataSpec.uri) : null;
         int limit = hostLimit(dataSpec.uri).get();
 
-        // A URL that already proved parallel requests help engages at once. A
-        // seek would otherwise pay the three-second measurement -- and the
-        // stall it exists to prevent -- on every jump.
-        if (state != null && state.parallelVerified && !state.parallelUnhelpful
-                && state.rangeProven
-                && limit > 1) {
+        // A URL that already proved ranges engages at once, so a seek does not
+        // pay for a fresh discovery request. The size is remembered from the
+        // previous response; the engine still validates every chunk's 206.
+        if (state != null && state.rangeProven && !state.unsuitable
+                && !state.parallelRefused && limit > 1
+                && !RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri)
+                && state.totalLength > position) {
             long end = dataSpec.length == C.LENGTH_UNSET
                     ? state.totalLength
                     : Math.min(state.totalLength, position + dataSpec.length);
-            if (end - position >= MIN_PARALLEL_BYTES) {
+            if (end > position) {
                 endPosition = end;
                 totalLength = state.totalLength;
-                engine = new Engine(dataSpec, position, end, state, 0);
+                engine = new Engine(dataSpec, position, end, state);
                 int used = Math.min(MAX_CONNECTIONS, limit);
                 logDecision(state, "parallel-remembered", String.format(Locale.US,
                         "Parallel %dx range: host=%s total=%.1f GB from=%.1f GB "
@@ -314,21 +264,17 @@ public final class ParallelRangeDataSource implements DataSource {
         }
 
         if (state != null) {
-            long remaining =
-                    endPosition == C.LENGTH_UNSET ? C.LENGTH_UNSET : endPosition - position;
-            // A bounded open counts too: a large HLS byterange segment is the
-            // video's own data, and the 206 that exposed it has already proved
-            // that ranges work. Small bounded opens never get here.
-            boolean canMeasure = state.rangeProven
-                    && !state.unsuitable
-                    && remaining >= MIN_PARALLEL_BYTES
-                    && limit > 1;
-            if (canMeasure && !state.parallelUnhelpful) {
-                measuring = true;
-                logDecision(state, "measure", String.format(Locale.US,
-                        "Single: host=%s total=%.1f GB from=%.1f GB (measuring throughput)",
-                        host(dataSpec.uri), totalLength / 1e9, position / 1e9));
-                setDiagnostics("single - measuring");
+            // Parallel is the default. Only the server's own answers keep this
+            // open on one request: no range support, a refusal earlier in the
+            // session, a host that asked for one connection, an unknown total,
+            // or a URL the 403 fallback learned must be served in bounded
+            // chunks.
+            boolean canParallel = state.rangeProven && !state.unsuitable
+                    && !state.parallelRefused && limit > 1
+                    && endPosition != C.LENGTH_UNSET && endPosition > position
+                    && !RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri);
+            if (canParallel) {
+                switchToParallel();
             } else if (state.unsuitable) {
                 logDecision(state, "single-norange", String.format(Locale.US,
                         "Single: host=%s total=%s (server ignores byte ranges)",
@@ -337,26 +283,34 @@ public final class ParallelRangeDataSource implements DataSource {
                                 ? String.format(Locale.US, "%.1f GB", totalLength / 1e9)
                                 : "unknown"));
                 setDiagnostics("single - server ignores ranges");
-            } else if (state.parallelUnhelpful) {
-                logDecision(state, "single-unhelpful", String.format(Locale.US,
-                        "Single: host=%s total=%.1f GB (parallel gave no gain)",
+            } else if (state.parallelRefused) {
+                logDecision(state, "single-refused", String.format(Locale.US,
+                        "Single: host=%s total=%.1f GB (parallel requests refused)",
                         host(dataSpec.uri), totalLength / 1e9));
-                setDiagnostics("single - parallel did not help");
+                setDiagnostics("single - parallel refused");
             } else if (limit <= 1) {
                 logDecision(state, "single-host", String.format(Locale.US,
                         "Single: host=%s (server limit is one connection)",
                         host(dataSpec.uri)));
                 setDiagnostics("single - host limit");
+            } else if (RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri)) {
+                logDecision(state, "single-bounded", String.format(Locale.US,
+                        "Single: host=%s (server requires bounded ranges)",
+                        host(dataSpec.uri)));
+                setDiagnostics("single - bounded ranges");
+            } else if (!state.rangeProven) {
+                logDecision(state, "single-unproven", String.format(Locale.US,
+                        "Single: host=%s (range support not proven)",
+                        host(dataSpec.uri)));
+                setDiagnostics("single - range support not proven");
             } else {
-                logDecision(state, "single-small", String.format(Locale.US,
-                        "Single: host=%s total=%s remaining=%.1f MB (too small or "
-                                + "unseekable to parallelise)",
+                logDecision(state, "single-unknown", String.format(Locale.US,
+                        "Single: host=%s total=%s (size unknown)",
                         host(dataSpec.uri),
                         totalLength > 0
                                 ? String.format(Locale.US, "%.1f GB", totalLength / 1e9)
-                                : "unknown",
-                        remaining > 0 ? remaining / 1e6 : 0));
-                setDiagnostics("single - small or unseekable");
+                                : "unknown"));
+                setDiagnostics("single - size unknown");
             }
         }
         return length;
@@ -415,17 +369,9 @@ public final class ParallelRangeDataSource implements DataSource {
         if (state.rangeProven) {
             return length;
         }
-        if (totalLength >= MIN_PARALLEL_BYTES) {
-            if (hasAcceptRanges(single.getResponseHeaders())) {
-                state.rangeProven = true;
-                return length;
-            }
-            probeRanges(state);
-            return length;
-        }
-        if (totalLength > 0) {
-            // Too small to bother: HLS segments, sidecars and playlists land
-            // here on every open. Probing them would double their requests.
+        if (hasAcceptRanges(single.getResponseHeaders())) {
+            // Trusted like the official engine; the first chunk validates.
+            state.rangeProven = true;
             return length;
         }
         if (!wholeFile) {
@@ -433,9 +379,10 @@ public final class ParallelRangeDataSource implements DataSource {
             // length) cannot be bounded for the chunk engine.
             return length;
         }
-        // A whole-file open with no Content-Length (chunked transfer). A
-        // byte-0 range probe discovers both the total and range support, which
-        // is the only way a chunked 80 GB film can be measured at all.
+        // A whole-file open that does not advertise ranges. One byte at the
+        // start settles it, whatever the file's size: a server that honours
+        // the range answers 206, and one that ignores it costs one response
+        // and stays single.
         probeRanges(state);
         return length;
     }
@@ -526,7 +473,6 @@ public final class ParallelRangeDataSource implements DataSource {
             }
         }
 
-        long started = measuring ? System.nanoTime() : 0L;
         int read;
         try {
             read = single.read(buffer, offset, length);
@@ -536,83 +482,7 @@ public final class ParallelRangeDataSource implements DataSource {
         if (read > 0) {
             position += read;
         }
-        if (measuring && read > 0) {
-            measuredNanos += System.nanoTime() - started;
-            measuredBytes += read;
-            if (measuredNanos >= MEASURE_MIN_NANOS && measuredBytes >= MEASURE_MIN_BYTES) {
-                long rate = measuredBytes * 1_000_000_000L / Math.max(1L, measuredNanos);
-                lastSingleRate = rate;
-                measuredNanos = 0;
-                measuredBytes = 0;
-                long remaining = endPosition == C.LENGTH_UNSET
-                        ? C.LENGTH_UNSET
-                        : endPosition - position;
-                long threshold = slowThresholdBytesPerSecond();
-                if (rate < threshold
-                        && remaining >= MIN_PARALLEL_BYTES) {
-                    measuring = false;
-                    switchToParallel(rate);
-                } else {
-                    // The connection is fast enough now. Keep measuring: a
-                    // burst at the start of a stream is often followed by the
-                    // real, shaped rate.
-                    setDiagnostics(String.format(Locale.US,
-                            "single - %.1f MB/s (need %.1f)",
-                            rate / 1e6, threshold / 1e6));
-                }
-            }
-            maybeSwitchOnStarvation();
-        }
         return read;
-    }
-
-    /**
-     * The single-connection rate below which parallel ranges are worth trying.
-     *
-     * <p>The absolute floor catches a connection that cannot sustain any video
-     * at all. The selected bitrate catches the much more common case where one
-     * socket is faster than that floor but still slower than the film, which
-     * the old fixed gate never noticed: a 90 Mbps remux needs 11.25 MB/s, so a
-     * 5 MB/s connection sat below the film and above the floor forever. The
-     * 25% headroom keeps the line away from a connection that merely equals
-     * the bitrate and therefore has no cushion for jitter. When the container
-     * declares no bitrate the floor still applies.
-     */
-    private long slowThresholdBytesPerSecond() {
-        long bitsPerSecond = signals.selectedBitrateBitsPerSecond.get();
-        if (bitsPerSecond <= 0) {
-            return SLOW_BYTES_PER_SECOND;
-        }
-        long bitrateBytesPerSecond = bitsPerSecond / 8L;
-        long headroom = bitrateBytesPerSecond * (SLOW_HEADROOM_PERCENT - 100L) / 100L;
-        return Math.max(SLOW_BYTES_PER_SECOND, bitrateBytesPerSecond + headroom);
-    }
-
-    /**
-     * A real playback stall with a nearly empty buffer is proof that one
-     * connection could not feed the player, regardless of what an average
-     * says. Switch at once; the chunk engine still verifies that parallel
-     * requests actually help, and the URL is remembered as single if they do
-     * not.
-     */
-    private void maybeSwitchOnStarvation() {
-        if (engine != null || !measuring || dataSpec == null
-                || signals.starvationCount.get() == seenStarvations) {
-            return;
-        }
-        UrlState state = urlState(dataSpec.uri);
-        if (state.unsuitable || state.parallelUnhelpful || !state.rangeProven
-                || endPosition == C.LENGTH_UNSET
-                || endPosition - position < MIN_PARALLEL_BYTES) {
-            return;
-        }
-        seenStarvations = signals.starvationCount.get();
-        long rate = lastSingleRate;
-        if (measuredNanos >= STARVATION_MIN_NANOS && measuredBytes >= STARVATION_MIN_BYTES) {
-            rate = measuredBytes * 1_000_000_000L / measuredNanos;
-        }
-        measuring = false;
-        switchToParallel(rate);
     }
 
     /**
@@ -630,39 +500,28 @@ public final class ParallelRangeDataSource implements DataSource {
         if (failed != null) {
             failed.close();
         }
-        UrlState state = dataSpec == null ? null : urlState(dataSpec.uri);
-        if (state != null) {
-            // Measure again on the next open instead of re-engaging blind; a
-            // host that just refused four sockets may allow two, and the gate
-            // will find that out.
-            state.parallelVerified = false;
-        }
         reopenSingle();
         setDiagnostics("single - fell back from parallel");
     }
 
     /** Leaves the single request at the current byte and starts ordered chunks. */
-    private void switchToParallel(long singleRate) {
+    private void switchToParallel() {
         DataSpec spec = dataSpec;
         if (spec == null || endPosition == C.LENGTH_UNSET) {
             return;
         }
         UrlState state = urlState(spec.uri);
-        if (state.unsuitable) {
+        if (state.unsuitable || state.parallelRefused
+                || RangeFallbackDataSource.requiresBoundedRanges(spec.uri)) {
             return;
         }
-        // Remembered before verification so a seek while the first chunks are
-        // still proving themselves engages at once; a poor gain clears it.
-        state.parallelVerified = true;
         closeSingleQuietly();
-        engine = new Engine(spec, position, endPosition, state, singleRate);
+        engine = new Engine(spec, position, endPosition, state);
         int used = Math.min(MAX_CONNECTIONS, hostLimit(spec.uri).get());
         logDecision(state, "parallel", String.format(Locale.US,
-                "Parallel %dx range: host=%s total=%.1f GB from=%.1f GB single=%.1f MB/s",
-                used, host(spec.uri), totalLength / 1e9, position / 1e9,
-                singleRate / 1e6));
-        setDiagnostics(String.format(Locale.US,
-                "parallel %dx - single %.1f MB/s", used, singleRate / 1e6));
+                "Parallel %dx range: host=%s total=%.1f GB from=%.1f GB",
+                used, host(spec.uri), totalLength / 1e9, position / 1e9));
+        setDiagnostics(String.format(Locale.US, "parallel %dx", used));
     }
 
     /** Continues the open range from the current byte over one normal request. */
@@ -715,7 +574,6 @@ public final class ParallelRangeDataSource implements DataSource {
 
     @Override
     public void close() throws IOException {
-        measuring = false;
         Engine current = engine;
         engine = null;
         if (current != null) {
@@ -751,15 +609,26 @@ public final class ParallelRangeDataSource implements DataSource {
         if (dataSpec.httpMethod != DataSpec.HTTP_METHOD_GET) {
             return false;
         }
+        // Only a whole-file progressive open is a video. HLS/DASH segments,
+        // playlists, keys and the Matroska cue probes do not carry both
+        // progressive flags and stay single: chunking a few-second segment
+        // only adds requests, and an HLS playlist or key is not a film. A
+        // bounded progressive request is never a film either.
+        if (dataSpec.length != C.LENGTH_UNSET
+                || (dataSpec.flags & PROGRESSIVE_FLAGS) != PROGRESSIVE_FLAGS) {
+            return false;
+        }
         String scheme = dataSpec.uri.getScheme();
         if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
             return false;
         }
-        if (dataSpec.length != C.LENGTH_UNSET && dataSpec.length < MIN_PARALLEL_BYTES) {
+        // A URL the 403 fallback learned must be served in bounded ranges is
+        // never chunked; the fallback already streams it in 1 MB pieces.
+        if (RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri)) {
             return false;
         }
         UrlState state = URL_STATES.get(dataSpec.uri.toString());
-        return state == null || !state.unsuitable;
+        return state == null || (!state.unsuitable && !state.parallelRefused);
     }
 
     private static UrlState urlState(Uri uri) {
@@ -926,7 +795,6 @@ public final class ParallelRangeDataSource implements DataSource {
         private final long end;
         private final UrlState state;
         private final AtomicInteger hostLimit;
-        private final long singleRate;
         private final ArrayDeque<Chunk> chunks = new ArrayDeque<>();
         private final Set<ManagedSource> activeSources =
                 Collections.newSetFromMap(new ConcurrentHashMap<ManagedSource, Boolean>());
@@ -942,22 +810,11 @@ public final class ParallelRangeDataSource implements DataSource {
         private boolean closed;
         @Nullable private String fallbackReason;
 
-        // Aggregate network bytes and the wall time during which at least one
-        // chunk worker was actually reading. Summing per-read times would count
-        // concurrent workers several times over and make four sockets look as
-        // slow as one.
-        private long netBytes;
-        private long activeNanos;
-        private int activeReaders;
-        private long activeSinceNanos;
-        private boolean verified;
-
-        Engine(DataSpec spec, long start, long end, UrlState state, long singleRate) {
+        Engine(DataSpec spec, long start, long end, UrlState state) {
             this.spec = spec;
             this.end = end;
             this.state = state;
             this.hostLimit = hostLimit(spec.uri);
-            this.singleRate = singleRate;
             this.readPosition = start;
             this.nextChunkStart = start;
             synchronized (lock) {
@@ -1208,37 +1065,28 @@ public final class ParallelRangeDataSource implements DataSource {
             long readTotal = 0;
             while (readTotal < toRead) {
                 int want = (int) Math.min((long) buffer.length, toRead - readTotal);
-                beginNetworkRead();
-                try {
-                    int read = source.read(buffer, 0, want);
-                    if (read == C.RESULT_END_OF_INPUT) {
-                        break;
-                    }
-                    if (read <= 0) {
-                        throw new IOException("No data from the range");
-                    }
-                    synchronized (lock) {
-                        if (closed) {
-                            return;
-                        }
-                        int space = chunk.data.length - chunk.filled;
-                        if (read > space) {
-                            // A source that returns more than it was asked for
-                            // must not overflow the chunk buffer.
-                            throw new IOException("Range delivered more than requested");
-                        }
-                        System.arraycopy(buffer, 0, chunk.data, chunk.filled, read);
-                        chunk.filled += read;
-                        netBytes += read;
-                        lock.notifyAll();
-                    }
-                    readTotal += read;
-                    // Still inside the active interval, so the gain check sees
-                    // this worker's latest wall-clock contribution.
-                    maybeVerifyGain();
-                } finally {
-                    endNetworkRead();
+                int read = source.read(buffer, 0, want);
+                if (read == C.RESULT_END_OF_INPUT) {
+                    break;
                 }
+                if (read <= 0) {
+                    throw new IOException("No data from the range");
+                }
+                synchronized (lock) {
+                    if (closed) {
+                        return;
+                    }
+                    int space = chunk.data.length - chunk.filled;
+                    if (read > space) {
+                        // A source that returns more than it was asked for
+                        // must not overflow the chunk buffer.
+                        throw new IOException("Range delivered more than requested");
+                    }
+                    System.arraycopy(buffer, 0, chunk.data, chunk.filled, read);
+                    chunk.filled += read;
+                    lock.notifyAll();
+                }
+                readTotal += read;
             }
             if (readTotal < toRead) {
                 synchronized (lock) {
@@ -1247,69 +1095,6 @@ public final class ParallelRangeDataSource implements DataSource {
                     }
                 }
                 throw new IOException("Range ended early");
-            }
-        }
-
-        /**
-         * Opens a "network active" interval. Concurrent workers share one
-         * interval: the clock runs once while any socket is delivering bytes,
-         * which is the comparable unit to the single connection's read time.
-         */
-        private void beginNetworkRead() {
-            synchronized (lock) {
-                if (activeReaders++ == 0) {
-                    activeSinceNanos = System.nanoTime();
-                }
-            }
-        }
-
-        private void endNetworkRead() {
-            synchronized (lock) {
-                if (activeReaders <= 0) {
-                    return;
-                }
-                if (--activeReaders == 0 && activeSinceNanos != 0) {
-                    activeNanos += System.nanoTime() - activeSinceNanos;
-                    activeSinceNanos = 0;
-                }
-            }
-        }
-
-        /**
-         * Compares the aggregate chunk rate with the rate the single request
-         * measured at the switch. A host that caps the whole client shows no
-         * gain and is remembered as single; the current chunks keep running to
-         * avoid a second stall mid-film. Holds the lock.
-         */
-        private void maybeVerifyGain() {
-            synchronized (lock) {
-                long active = activeNanos + (activeSinceNanos == 0
-                        ? 0L
-                        : System.nanoTime() - activeSinceNanos);
-                if (verified || singleRate <= 0
-                        || active < VERIFY_MIN_NANOS || netBytes < VERIFY_MIN_BYTES) {
-                    return;
-                }
-                verified = true;
-                long parallelRate = netBytes * 1_000_000_000L / Math.max(1L, active);
-                if (parallelRate * 100L < singleRate * VERIFY_MIN_GAIN_PERCENT) {
-                    state.parallelVerified = false;
-                    state.parallelUnhelpful = true;
-                    Log.i(TAG, String.format(Locale.US,
-                            "Parallel gives %.1f MB/s vs %.1f MB/s on one connection; "
-                                    + "staying single for this URL",
-                            parallelRate / 1e6, singleRate / 1e6));
-                    setDiagnostics(String.format(Locale.US,
-                            "parallel %dx - %.1f MB/s (single %.1f) - no gain",
-                            connections(), parallelRate / 1e6, singleRate / 1e6));
-                } else {
-                    Log.i(TAG, String.format(Locale.US,
-                            "Parallel gives %.1f MB/s vs %.1f MB/s on one connection",
-                            parallelRate / 1e6, singleRate / 1e6));
-                    setDiagnostics(String.format(Locale.US,
-                            "parallel %dx - %.1f MB/s (single %.1f)",
-                            connections(), parallelRate / 1e6, singleRate / 1e6));
-                }
             }
         }
 
@@ -1345,6 +1130,14 @@ public final class ParallelRangeDataSource implements DataSource {
                 chunk.notBefore = now + 1000L * Math.min(8, 1 << Math.min(3, chunk.attempts));
                 chunk.attempts = Math.min(chunk.attempts + 1, MAX_CHUNK_ATTEMPTS - 1);
                 return;
+            } else if (status == 403) {
+                // The server refuses these chunk requests. Keep this URL on one
+                // stream and let the 403 fallback retry a bounded open at the
+                // exact byte where the chunks stopped. A different video has a
+                // different URL, so it still starts parallel.
+                state.parallelRefused = true;
+                fail("HTTP 403");
+                return;
             } else if (status >= 400 && status < 500) {
                 fail("HTTP " + status);
                 return;
@@ -1372,20 +1165,17 @@ public final class ParallelRangeDataSource implements DataSource {
     public static final class Factory implements DataSource.Factory {
         private final DataSource.Factory singleFactory;
         private final DataSource.Factory chunkFactory;
-        private final BufferSignals signals;
 
         public Factory(
                 DataSource.Factory singleFactory,
-                DataSource.Factory chunkFactory,
-                BufferSignals signals) {
+                DataSource.Factory chunkFactory) {
             this.singleFactory = singleFactory;
             this.chunkFactory = chunkFactory;
-            this.signals = signals;
         }
 
         @Override
         public DataSource createDataSource() {
-            return new ParallelRangeDataSource(singleFactory, chunkFactory, signals);
+            return new ParallelRangeDataSource(singleFactory, chunkFactory);
         }
     }
 }

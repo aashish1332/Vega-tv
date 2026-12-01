@@ -235,15 +235,14 @@ class DetailViewModel : ViewModel() {
                         // directLinks first turned four servers into "EP 1–4".
                         val raw = if (movie) {
                             season.directLinks.map { d ->
-                                // A rendition card with no title of its own still
-                                // has a name: the season's quality label. Without
-                                // it the card would read "Episode 1".
-                                val title = d.title.trim().ifBlank {
-                                    season.quality?.trim().orEmpty()
-                                        .ifBlank { season.title.trim() }
-                                }
+                                // The card label comes from the same function the
+                                // player's Quality list uses, so the label the
+                                // viewer picks is exactly the label the player
+                                // shows. A card titled "Movie" or "Download"
+                                // falls back to the release heading, never to a
+                                // bare "2160p".
                                 EpisodeItem(
-                                    title = title,
+                                    title = tv.vega.tv.player.movieCardLabel(season, d.title),
                                     link = d.link,
                                     image = d.image,
                                     // A movie's intro/outro can arrive on the
@@ -253,7 +252,7 @@ class DetailViewModel : ViewModel() {
                                     skip = d.skip,
                                     skips = d.skips,
                                 )
-                            }
+                            }.filter { it.link.isNotBlank() }
                         } else {
                             val listed = season.episodesLink
                                 ?.takeIf { it.isNotBlank() }

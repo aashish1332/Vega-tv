@@ -403,7 +403,14 @@ fun PlayerScreen(
                     )
                     .createDataSource()
         }
-    val headerHttp = remember { mediaFactory(NetClients.http) }
+    // Every media request is wrapped so a server that answers a large
+    // unbounded GET with 403 is retried as a bounded 1 MB range, exactly as
+    // the official client does. Once that probe succeeds, the URL is streamed
+    // in bounded chunks for the rest of the session, so a seek, a quality
+    // switch or a later open on the same URL cannot turn into a 403.
+    val headerHttp = remember {
+        tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(NetClients.http))
+    }
     // Chunk downloads must be genuinely separate sockets. On the shared
     // HTTP/2 client, "four connections" is four multiplexed streams on one TCP
     // connection, so a server that shapes each connection still starves the
@@ -417,23 +424,16 @@ fun PlayerScreen(
                 .build(),
         )
     }
-    // Any progressive video can outrun one TCP connection even when the link
-    // has more capacity: a 300 MB episode on a throttled host behaves exactly
-    // like an 80 GB 4K remux. This source starts with one request, measures how
-    // fast it really delivers, and only then continues over ordered 1->8 MB
-    // chunks on up to four HTTP/1.1 sockets. If parallel requests do not
-    // measurably help, the URL stays single for the rest of the session. It
-    // sits *below* the Matroska wrapper so the cue/header probes above stay
-    // single-request; small HLS segments, sidecars and small files pass
-    // untouched.
-    //
-    // The load control publishes the film's own bitrate and every real network
-    // stall through this holder, so the source can tell a genuinely starved
-    // connection from a healthy one even when the provider declares no
-    // bitrate.
+    // Any progressive video is delivered over ordered 1->8 MB chunks on up to
+    // four HTTP/1.1 sockets. The decision is unconditional: size and the
+    // server's single-connection speed do not matter. It sits *below* the
+    // Matroska wrapper so the cue/header probes above stay single-request;
+    // HLS/DASH requests (playlists, keys, segments) pass untouched because
+    // they never carry both flags the source requires, and a side-loaded
+    // subtitle carries only FLAG_ALLOW_GZIP.
     val bufferSignals = remember { BufferSignals() }
     val parallelHttp = remember {
-        ParallelRangeDataSource.Factory(headerHttp, rangeChunkHttp, bufferSignals)
+        ParallelRangeDataSource.Factory(headerHttp, rangeChunkHttp)
     }
     // Matroska files whose Cues are reachable only through a chained SeekHead
     // make Media3 report the stream as unseekable, and every seek then restarts

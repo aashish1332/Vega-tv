@@ -101,7 +101,11 @@ object PlaybackSession {
         // not a playlist. Keeping them as episodes made Prev/Next and auto-next
         // jump between 4K and 1080p copies; the rendition list belongs in
         // [qualityAlternates], which switches the one playing link in place.
-        val qualityDeck = isMovieInfo(info) && episodes.size > 1
+        // The alternates are the caller's own determination that the page's
+        // cards are renditions, so they collapse the deck even when the
+        // provider's shape defeats [isMovieInfo].
+        val qualityDeck = episodes.size > 1 &&
+            (qualityAlternates.size > 1 || isMovieInfo(info))
         this.title = title
         this.posterUrl = posterUrl
         // A normal detail playback supersedes any legacy resume fallback.
@@ -164,105 +168,92 @@ data class QualityLink(val label: String, val link: String)
 private val EPISODE_TITLE =
     Regex("""(?i)\b(?:s\d{1,3}\s*[._\- ]?\s*e\d{1,3}|episode\s*\d{1,4}|ep\s*\d{1,4})\b""")
 
+/** A label that names a rendition (a resolution or a file size). */
+private fun namesRendition(label: String): Boolean =
+    qualityTier(label) > 0 || qualitySizeMb(label) > 0
+
 /**
- * Whether a season entry's direct links are a movie's quality cards.
+ * The exact title the detail page prints on a movie's rendition card.
  *
- * Some providers ship a movie as one "season" whose direct links are renditions
- * named by quality ("4K HDR REMUX … 80.2GB"), with no `type` set. Two or more
- * titles that name a rendition and not an episode are the signal; an episode
- * list ("S01E02", "Episode 3") never qualifies.
+ * The player's Quality list and the detail page both call this, so the label
+ * the viewer chose is the label the player shows. The release heading is the
+ * fullest name the provider gives ("Spider-Man (2021) 2160p HDR IMAX 82GB"), so
+ * it wins whenever it names a rendition; a card title is used when it is the
+ * richer one, and the bare `quality` field ("2160p") is the last resort.
  */
-private fun looksLikeQualityCards(season: SeasonEntry): Boolean {
-    if (!season.episodesLink.isNullOrBlank()) return false
-    val links = season.directLinks
-    if (links.size < 2) return false
-    return links.count { d ->
-        val title = d.title.trim()
-        title.isNotBlank() &&
-            !EPISODE_TITLE.containsMatchIn(title) &&
-            (qualityTier(title) > 0 || qualitySizeMb(title) > 0)
-    } >= 2
+fun movieCardLabel(season: SeasonEntry, cardTitle: String): String {
+    val card = cardTitle.trim()
+    val heading = season.title.trim()
+    val quality = season.quality?.trim().orEmpty()
+    // The heading wins when it names a rendition and the card either names
+    // none ("Movie", "Download") or is contained in the fuller heading
+    // ("1080p" → "Spider-Man (2021) 1080p HDR 20GB").
+    if (heading.isNotBlank() && namesRendition(heading) &&
+        (card.isBlank() || !namesRendition(card) || heading.contains(card, true))
+    ) {
+        return heading
+    }
+    if (card.isNotBlank()) return card
+    if (heading.isNotBlank()) return heading
+    return quality
 }
 
 /**
- * A movie, including the providers that leave `type` blank. Shows are only
- * treated as movies when every entry is a clearly-labelled rendition.
+ * Whether a title is a movie, including the providers that leave `type` blank.
+ *
+ * The structural signal is the episode list: a show names one (`episodesLink`)
+ * for the seasons it publishes, while a movie's linkList is a deck of
+ * renditions. Counting the cards instead of requiring exactly one link per
+ * entry is what keeps a provider that lists two servers per quality a movie.
+ * A deck whose titles name episodes ("S01E02") is a show, never a movie.
  */
 fun isMovieInfo(info: VegaInfo?): Boolean {
     if (info == null) return false
     if (info.type.equals("movie", true)) return true
     if (info.type.isNotBlank()) return false
     val list = info.linkList
-    return when {
-        list.isEmpty() -> false
-        list.size == 1 -> looksLikeQualityCards(list[0])
-        else -> list.all { it.episodesLink.isNullOrBlank() && it.directLinks.size == 1 } &&
-            list.all { !it.quality.isNullOrBlank() }
+    if (list.isEmpty()) return false
+    if (list.any { !it.episodesLink.isNullOrBlank() }) return false
+    if (list.any { season -> season.directLinks.any { EPISODE_TITLE.containsMatchIn(it.title) } }) {
+        return false
     }
+    return list.sumOf { season -> season.directLinks.count { it.link.isNotBlank() } } >= 2
 }
 
 /**
  * Movie quality cards → player Quality entries.
  *
- * Providers model a movie's renditions in two shapes, and the viewer should see
- * the same card titles the detail page shows ("4K HDR REMUX HEVC H265 IMAX
- * 80.2GB"), not a bare "2160p":
- *
- *  1. One season whose direct links are the quality cards (the usual shape).
- *  2. Several seasons, each quality label in `quality`/`title` with one link.
- *
- * Shows are excluded by the provider's own `type`; when the type is missing,
- * only the movie shape (no episode lists and a quality label on every entry)
- * qualifies, so "Season 2" is never mistaken for a rendition. The result is
- * ordered best-first: resolution tier, then file size.
+ * Every label comes from [movieCardLabel], the same function the detail page
+ * uses for its cards, so the player shows the whole card title ("4K HDR REMUX
+ * HEVC IMAX 80.2GB") rather than the stream's bare `quality` ("2160p"). A show
+ * is excluded by its episode lists (or by card titles that name episodes); an
+ * explicit `type = movie` always qualifies. The result is ordered best-first:
+ * resolution tier, then file size.
  */
 fun qualityLinksOf(info: VegaInfo?): List<QualityLink> {
     if (info == null) return emptyList()
     val list = info.linkList
     if (list.isEmpty()) return emptyList()
-    if (!isMovieInfo(info)) return emptyList()
-
-    // Shape 1: the detail page's cards live in directLinks.
-    val fromCards = list.flatMap { season ->
-        val seasonLabel = season.quality?.trim().orEmpty().ifBlank { season.title.trim() }
+    val explicitMovie = info.type.equals("movie", true)
+    if (!explicitMovie) {
+        if (list.any { !it.episodesLink.isNullOrBlank() }) return emptyList()
+        if (list.any { season ->
+                season.directLinks.any { EPISODE_TITLE.containsMatchIn(it.title) }
+            }
+        ) {
+            return emptyList()
+        }
+    }
+    return list.flatMap { season ->
         season.directLinks.mapNotNull { d ->
             val link = d.link.trim()
             if (link.isBlank()) return@mapNotNull null
-            val label = richQualityLabel(d.title, seasonLabel)
+            val label = movieCardLabel(season, d.title)
             if (label.isBlank()) null else QualityLink(label, link)
         }
-    }
-    // Shape 2: one rendition per season entry.
-    val base = fromCards.ifEmpty {
-        list.mapNotNull { season ->
-            val link = season.directLinks.firstOrNull()?.link?.trim().orEmpty()
-            val label = season.quality?.trim().orEmpty()
-                .ifBlank { season.title.trim() }
-                .ifBlank { season.directLinks.firstOrNull()?.title?.trim().orEmpty() }
-            if (link.isBlank() || label.isBlank()) null else QualityLink(label, link)
-        }
-    }
-    return base.distinctBy { it.link }
+    }.distinctBy { it.link }
         .sortedWith(
             compareByDescending<QualityLink> { qualityTier(it.label) }
                 .thenByDescending { qualitySizeMb(it.label) },
         )
-}
-
-/**
- * Prefer whichever of the card title and the season label actually names a
- * rendition; a generic card title ("Download") must not hide "4K HDR … 80GB".
- */
-private fun richQualityLabel(card: String, season: String): String {
-    val c = card.trim()
-    val s = season.trim()
-    if (c.isBlank()) return s
-    if (s.isBlank()) return c
-    val cRich = qualityTier(c) > 0 || qualitySizeMb(c) > 0
-    val sRich = qualityTier(s) > 0 || qualitySizeMb(s) > 0
-    return when {
-        cRich -> c
-        sRich -> s
-        else -> c
-    }
 }
