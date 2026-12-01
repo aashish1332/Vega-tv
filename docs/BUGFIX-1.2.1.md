@@ -270,3 +270,12 @@ Not touched in this build:
 6. Open the Quality menu: every entry shows the full card label, and the
    current entry matches what was chosen on the detail page.
 7. Play an HLS title: it must still start; HLS must stay single-request.
+
+## 9. Release
+
+- Code commit `52c84f4`, record commit `2cb34ce`, annotated tag `v1.2.1`.
+- Release: https://github.com/aashish1332/Vega-tv/releases/tag/v1.2.1
+- Asset `VegaTV-1.2.1.apk`, 23,890,607 bytes, SHA-256
+  `007835CDED703D3596658E56D0A327380AF703EEE77A7F4BB70E222A81DD0E8C`.
+  GitHub reports the same `sha256:` digest for the uploaded asset.
+- Device test (item 12) remains open; the release notes ask for it.
