@@ -36,9 +36,9 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator
  * so a low-RAM stick does not start allocating like a 4K box.
  *
  * The control also publishes the selected video+audio bitrate and every real
- * network stall through [BufferSignals]. The parallel data source uses the
- * bitrate to decide whether one connection can feed the film, and a stall as a
- * last-resort signal when the container does not declare a bitrate.
+ * network stall through [BufferSignals]. The bitrate is kept for diagnostics
+ * and future pacing decisions; parallel delivery itself is unconditional, so a
+ * slow single connection is never a reason to stay serial.
  */
 class VegaLoadControl(
     private val allocator: DefaultAllocator,

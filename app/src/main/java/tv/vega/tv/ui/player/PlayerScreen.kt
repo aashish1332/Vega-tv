@@ -1254,6 +1254,9 @@ fun PlayerScreen(
                 // being replaced.
                 .setMediaId(cur.link)
                 .setSubtitleConfigurations(subs).build()
+            // The Stats overlay is per media item: a previous film's fallback
+            // reason must never be shown against this one.
+            tv.vega.tv.player.ParallelRangeDataSource.resetDiagnostics()
             player.setMediaItem(item)
             player.prepare()
             // The stream is selected: tear down the provider WebView

@@ -57,10 +57,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * A side-loaded subtitle is loaded by {@code SingleSampleMediaSource}, which
  * sets only {@code FLAG_ALLOW_GZIP}, so it stays on one request too. A 429 or
  * 503 lowers the connection count for that host. A server that ignores a range
- * is marked unsuitable and the open falls back to one request. A URL that
- * refuses parallel chunks with a 403 falls back to one bounded stream and is
- * not retried in parallel for the rest of the session; a new video has a new
- * URL and starts parallel again. Query strings are never logged.
+ * is marked unsuitable and the open falls back to one request. A 403 on a
+ * chunk is not taken as proof that the server refuses parallel playback: the
+ * same URL is retried with three sockets, then two, then a 1 MB bounded range,
+ * then an open-ended range, then the shared HTTP/2 client, and finally one
+ * socket. Only when every shape is refused does that URL stay on one bounded
+ * stream for the rest of the session; a new video has a new URL and starts
+ * parallel again. Query strings are never logged.
  */
 public final class ParallelRangeDataSource implements DataSource {
     private static final String TAG = "VegaParallelStream";
@@ -78,6 +81,29 @@ public final class ParallelRangeDataSource implements DataSource {
     private static final long CONFIRM_PLAYBACK_BYTES = 512L * 1024L;
     private static final int READ_BUFFER_BYTES = 64 * 1024;
     private static final int MAX_CHUNK_ATTEMPTS = 3;
+    /**
+     * 403s within this window are one burst: several sockets can be refused at
+     * the same instant, and each burst gets exactly one new request shape. The
+     * retry below waits slightly longer than this, so a sequential retry is a
+     * new burst and actually advances the ladder instead of repeating a shape.
+     */
+    private static final long FORBIDDEN_BURST_MS = 1000L;
+    /** Safety net; the request shapes run out before this many bursts. */
+    private static final int MAX_FORBIDDEN_BURSTS = 8;
+    /** A 403 right after the chunk sockets close clears within this many tries. */
+    private static final int MAX_FORBIDDEN_REOPEN_ATTEMPTS = 3;
+    /** Initial opens retried when the previous stream's sockets are still counted. */
+    private static final int MAX_OPEN_ATTEMPTS = 3;
+    /**
+     * The 403 request-shape ladder may retry for a while, but the player must
+     * not stay dry that long: once it has been starved this long with the
+     * ladder still active, one request takes over.
+     */
+    private static final long FORBIDDEN_STALL_MS = 4000L;
+    /** How long the engine may keep draining buffered chunks before the fallback. */
+    private static final long DRAIN_TIMEOUT_MS = 4000L;
+    /** A drain that stops receiving bytes for this long is a dead socket, not progress. */
+    private static final long DRAIN_STALL_MS = 1000L;
     private static final int MAX_REMEMBERED_URLS = 32;
     /** 429s within this time of a cut belong to the same burst and do not cut again. */
     private static final long RATE_LIMIT_BURST_MS = 3000L;
@@ -127,7 +153,7 @@ public final class ParallelRangeDataSource implements DataSource {
         return thread;
     });
 
-    /** The decision the last playback made, for the Stats overlay. */
+    /** The decision the current media item made, for the Stats overlay. */
     private static volatile String diagnostics = "one connection";
 
     /**
@@ -137,6 +163,18 @@ public final class ParallelRangeDataSource implements DataSource {
      */
     public static String diagnostics() {
         return diagnostics;
+    }
+
+    /**
+     * Clears the Stats line for a newly selected media item.
+     *
+     * <p>Without this the overlay keeps the previous video's decision, so an
+     * HLS stream or a retried film can display a stale "fell back from
+     * parallel" that belongs to something the user is no longer watching.
+     * Called immediately before the player replaces its media item.
+     */
+    public static void resetDiagnostics() {
+        diagnostics = "one connection";
     }
 
     private static void setDiagnostics(String value) {
@@ -154,6 +192,24 @@ public final class ParallelRangeDataSource implements DataSource {
          * not affected.
          */
         volatile boolean parallelRefused;
+        /**
+         * Sockets this URL accepted after a 403. Learned per URL, not per host:
+         * a refusal on one file must not silently serialise every later video
+         * on the same CDN.
+         */
+        volatile int connectionCap = MAX_CONNECTIONS;
+        /**
+         * Request size a 403 taught this URL to accept. 0 means the full chunk;
+         * a value means every chunk is filled by requests of at most this many
+         * bytes. Some hosts reject large ranges but serve 1 MB ones.
+         */
+        volatile int chunkRequestBytes;
+        /** A 403 taught this URL that only an open-ended range is accepted. */
+        volatile boolean openEndedChunks;
+        /** A 403 taught this URL that only the shared HTTP/2 client is accepted. */
+        volatile boolean chunkViaSingleFactory;
+        /** How many 403 request shapes this URL has already tried. */
+        volatile int forbiddenStep;
         /** Avoids repeating the same log line on every seek within one file. */
         volatile String lastDecision = "";
     }
@@ -203,16 +259,22 @@ public final class ParallelRangeDataSource implements DataSource {
         totalLength = C.LENGTH_UNSET;
         responseHeaders = Collections.emptyMap();
 
-        boolean eligible = suitable(dataSpec);
-        UrlState state = eligible ? urlState(dataSpec.uri) : null;
+        boolean media = isProgressiveMedia(dataSpec);
+        UrlState state = media ? urlState(dataSpec.uri) : null;
+        boolean bounded = media && RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri);
+        if (bounded && state != null && state.chunkRequestBytes == 0) {
+            // The URL already proved that a 1 MB bounded range works. Start the
+            // chunk engine with that exact shape instead of letting its first
+            // larger request discover the refusal again.
+            state.chunkRequestBytes = (int) RangeFallbackDataSource.CHUNK_SIZE;
+        }
         int limit = hostLimit(dataSpec.uri).get();
 
         // A URL that already proved ranges engages at once, so a seek does not
         // pay for a fresh discovery request. The size is remembered from the
         // previous response; the engine still validates every chunk's 206.
         if (state != null && state.rangeProven && !state.unsuitable
-                && !state.parallelRefused && limit > 1
-                && !RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri)
+                && !state.parallelRefused && limit > 1 && state.connectionCap > 1
                 && state.totalLength > position) {
             long end = dataSpec.length == C.LENGTH_UNSET
                     ? state.totalLength
@@ -221,31 +283,57 @@ public final class ParallelRangeDataSource implements DataSource {
                 endPosition = end;
                 totalLength = state.totalLength;
                 engine = new Engine(dataSpec, position, end, state);
-                int used = Math.min(MAX_CONNECTIONS, limit);
-                logDecision(state, "parallel-remembered", String.format(Locale.US,
-                        "Parallel %dx range: host=%s total=%.1f GB from=%.1f GB "
+                int used = Math.min(MAX_CONNECTIONS,
+                        Math.min(limit, state.connectionCap));
+                logDecision(state, "parallel-remembered-" + used + modeSuffix(state),
+                        String.format(Locale.US,
+                        "Parallel %dx range%s: host=%s total=%.1f GB from=%.1f GB "
                                 + "(remembered)",
-                        used, host(dataSpec.uri), totalLength / 1e9, position / 1e9));
+                        used, modeSuffix(state), host(dataSpec.uri),
+                        totalLength / 1e9, position / 1e9));
                 setDiagnostics(String.format(Locale.US,
-                        "parallel %dx - remembered", used));
+                        "parallel %dx%s - remembered", used, modeSuffix(state)));
                 return end - position;
             }
         }
 
         // One normal request discovers the size and range support, and is the
-        // stream playback falls back to.
+        // stream playback falls back to. A 403 right after the previous
+        // stream's sockets closed is often transient (the server still counts
+        // them), so a seek, a quality switch or the next video retries it
+        // briefly instead of surfacing a playback error.
         singleOpen = true;
         long length;
-        try {
-            length = single.open(dataSpec);
-        } catch (IOException error) {
-            singleOpen = false;
-            throw error;
-        } catch (RuntimeException error) {
-            // Keep unchecked failures from a data source out of ExoPlayer's
-            // loading thread; an IOException is a normal playback error.
-            singleOpen = false;
-            throw new IOException("Could not open the stream", error);
+        for (int attempt = 1; ; attempt++) {
+            try {
+                length = single.open(dataSpec);
+                break;
+            } catch (HttpDataSource.InvalidResponseCodeException e) {
+                boolean retryable = e.responseCode == 403
+                        || e.responseCode == 429 || e.responseCode == 503;
+                if (!retryable || attempt >= MAX_OPEN_ATTEMPTS) {
+                    closeSingleQuietly();
+                    throw e;
+                }
+                closeSingleQuietly();
+                try {
+                    Thread.sleep(1000L << (attempt - 1));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new java.io.InterruptedIOException();
+                }
+                singleOpen = true;
+            } catch (IOException error) {
+                // A failed open must not leave the wrapper's upstream socket
+                // behind; the next open replaces this state entirely.
+                closeSingleQuietly();
+                throw error;
+            } catch (RuntimeException error) {
+                // Keep unchecked failures from a data source out of ExoPlayer's
+                // loading thread; an IOException is a normal playback error.
+                closeSingleQuietly();
+                throw new IOException("Could not open the stream", error);
+            }
         }
         responseHeaders = single.getResponseHeaders();
 
@@ -266,13 +354,12 @@ public final class ParallelRangeDataSource implements DataSource {
         if (state != null) {
             // Parallel is the default. Only the server's own answers keep this
             // open on one request: no range support, a refusal earlier in the
-            // session, a host that asked for one connection, an unknown total,
-            // or a URL the 403 fallback learned must be served in bounded
-            // chunks.
+            // session, or a known size that cannot bound the engine. A URL that
+            // needs bounded ranges still runs the chunk engine, in 1 MB pieces.
             boolean canParallel = state.rangeProven && !state.unsuitable
                     && !state.parallelRefused && limit > 1
-                    && endPosition != C.LENGTH_UNSET && endPosition > position
-                    && !RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri);
+                    && state.connectionCap > 1
+                    && endPosition != C.LENGTH_UNSET && endPosition > position;
             if (canParallel) {
                 switchToParallel();
             } else if (state.unsuitable) {
@@ -293,16 +380,21 @@ public final class ParallelRangeDataSource implements DataSource {
                         "Single: host=%s (server limit is one connection)",
                         host(dataSpec.uri)));
                 setDiagnostics("single - host limit");
-            } else if (RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri)) {
-                logDecision(state, "single-bounded", String.format(Locale.US,
-                        "Single: host=%s (server requires bounded ranges)",
+            } else if (state.connectionCap <= 1) {
+                logDecision(state, "single-urlcap", String.format(Locale.US,
+                        "Single: host=%s (this URL refused extra connections)",
                         host(dataSpec.uri)));
-                setDiagnostics("single - bounded ranges");
+                setDiagnostics("single - URL connection limit");
             } else if (!state.rangeProven) {
                 logDecision(state, "single-unproven", String.format(Locale.US,
                         "Single: host=%s (range support not proven)",
                         host(dataSpec.uri)));
                 setDiagnostics("single - range support not proven");
+            } else if (bounded) {
+                logDecision(state, "single-bounded", String.format(Locale.US,
+                        "Single: host=%s (server requires bounded ranges)",
+                        host(dataSpec.uri)));
+                setDiagnostics("single - bounded ranges");
             } else {
                 logDecision(state, "single-unknown", String.format(Locale.US,
                         "Single: host=%s total=%s (size unknown)",
@@ -314,6 +406,103 @@ public final class ParallelRangeDataSource implements DataSource {
             }
         }
         return length;
+    }
+
+    /**
+     * True only for the whole-file progressive request Media3 makes for a film.
+     * HLS/DASH segments, playlists, keys, subtitles and the Matroska cue probes
+     * never carry both progressive flags, so they cannot overwrite the video's
+     * mode in the Stats overlay.
+     */
+    private static boolean isProgressiveMedia(DataSpec dataSpec) {
+        if (dataSpec.httpMethod != DataSpec.HTTP_METHOD_GET
+                || dataSpec.length != C.LENGTH_UNSET
+                || (dataSpec.flags & PROGRESSIVE_FLAGS) != PROGRESSIVE_FLAGS) {
+            return false;
+        }
+        String scheme = dataSpec.uri.getScheme();
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    /** Short suffix describing a learned request shape, for logs and Stats. */
+    private static String modeSuffix(UrlState state) {
+        StringBuilder suffix = new StringBuilder();
+        if (state.chunkViaSingleFactory) {
+            suffix.append(" HTTP/2");
+        }
+        if (state.openEndedChunks) {
+            suffix.append(" open-ended");
+        } else if (state.chunkRequestBytes > 0) {
+            suffix.append(" 1MB ranges");
+        }
+        return suffix.toString();
+    }
+
+    /**
+     * Applies the next request shape a 403 taught us to try, in the order most
+     * likely to clear the refusal without giving up parallel delivery.
+     *
+     * <p>Right after the switch the server may still count the single request
+     * that was just closed, so the first shapes keep three sockets, then two.
+     * Only then do the range shapes change: 1 MB bounded ranges, open-ended
+     * ranges (unless this URL already proved it needs bounded ones), and the
+     * shared HTTP/2 client. One socket is the last resort before the URL stays
+     * single.
+     *
+     * <p>A connection cap only changes anything when more requests are
+     * actually running than the new cap allows. At startup the engine runs two
+     * chunks, so the three- and two-socket steps would be no-ops; they are
+     * skipped and the range shapes are reached before the player's stall
+     * deadline, not after it. A cap that cannot reduce the current request
+     * count is left for a later refusal, when more chunks are in flight.
+     *
+     * @param running requests still downloading when this refusal arrived
+     * @return a short description of the new shape, or null when exhausted
+     */
+    @Nullable
+    private static String advanceForbiddenShape(UrlState state, Uri uri, int running) {
+        boolean boundedRequired = RangeFallbackDataSource.requiresBoundedRanges(uri);
+        while (state.forbiddenStep < 6) {
+            int step = state.forbiddenStep++;
+            if (step == 0) {
+                if (running >= 3 && state.connectionCap > 3) {
+                    state.connectionCap = 3;
+                    return "3 connections";
+                }
+            } else if (step == 1) {
+                if (running >= 2 && state.connectionCap > 2) {
+                    state.connectionCap = 2;
+                    return "2 connections";
+                }
+            } else if (step == 2) {
+                if (state.chunkRequestBytes == 0) {
+                    state.chunkRequestBytes = (int) RangeFallbackDataSource.CHUNK_SIZE;
+                    state.openEndedChunks = false;
+                    return "1MB ranges";
+                }
+            } else if (step == 3) {
+                if (!boundedRequired && !state.openEndedChunks) {
+                    state.openEndedChunks = true;
+                    state.chunkRequestBytes = 0;
+                    return "open-ended ranges";
+                }
+            } else if (step == 4) {
+                if (!state.chunkViaSingleFactory) {
+                    state.chunkViaSingleFactory = true;
+                    state.openEndedChunks = false;
+                    // Keep a learned 1 MB range shape: a URL can need both
+                    // bounded ranges and the HTTP/2 client, and resetting the
+                    // size here would re-try the large range that already 403d.
+                    return "HTTP/2 chunks";
+                }
+            } else if (step == 5) {
+                if (running >= 1 && state.connectionCap > 1) {
+                    state.connectionCap = 1;
+                    return "1 connection";
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -494,14 +683,35 @@ public final class ParallelRangeDataSource implements DataSource {
      * must degrade to ordinary streaming rather than stop playback.
      */
     private void fallBackToSingle(@Nullable String reason) throws IOException {
-        Log.i(TAG, "Back to one connection: " + reason);
+        String detail = shortReason(reason);
+        Log.i(TAG, "Back to one connection: " + (detail.isEmpty() ? "unknown" : detail));
+        // Publish the reason before the reopen: if the single request also
+        // fails, the Stats overlay still names what ended the parallel phase.
+        setDiagnostics("single - fell back from parallel"
+                + (detail.isEmpty() ? "" : " (" + detail + ")"));
         Engine failed = engine;
         engine = null;
         if (failed != null) {
             failed.close();
         }
         reopenSingle();
-        setDiagnostics("single - fell back from parallel");
+    }
+
+    /**
+     * Keeps a fallback reason short and free of a query string. The Stats
+     * overlay and logcat are read by the user, and a signed URL's query is a
+     * credential.
+     */
+    private static String shortReason(@Nullable String reason) {
+        if (reason == null) {
+            return "";
+        }
+        String clean = reason.replace('\n', ' ').replace('\r', ' ').trim();
+        int query = clean.indexOf('?');
+        if (query >= 0) {
+            clean = clean.substring(0, query).trim();
+        }
+        return clean.length() <= 64 ? clean : clean.substring(0, 64) + "...";
     }
 
     /** Leaves the single request at the current byte and starts ordered chunks. */
@@ -511,17 +721,23 @@ public final class ParallelRangeDataSource implements DataSource {
             return;
         }
         UrlState state = urlState(spec.uri);
-        if (state.unsuitable || state.parallelRefused
-                || RangeFallbackDataSource.requiresBoundedRanges(spec.uri)) {
+        if (state.unsuitable || state.parallelRefused) {
             return;
+        }
+        if (state.chunkRequestBytes == 0
+                && RangeFallbackDataSource.requiresBoundedRanges(spec.uri)) {
+            state.chunkRequestBytes = (int) RangeFallbackDataSource.CHUNK_SIZE;
         }
         closeSingleQuietly();
         engine = new Engine(spec, position, endPosition, state);
-        int used = Math.min(MAX_CONNECTIONS, hostLimit(spec.uri).get());
-        logDecision(state, "parallel", String.format(Locale.US,
-                "Parallel %dx range: host=%s total=%.1f GB from=%.1f GB",
-                used, host(spec.uri), totalLength / 1e9, position / 1e9));
-        setDiagnostics(String.format(Locale.US, "parallel %dx", used));
+        int used = Math.min(MAX_CONNECTIONS,
+                Math.min(hostLimit(spec.uri).get(), state.connectionCap));
+        logDecision(state, "parallel-" + used + modeSuffix(state), String.format(Locale.US,
+                "Parallel %dx range%s: host=%s total=%.1f GB from=%.1f GB",
+                used, modeSuffix(state), host(spec.uri),
+                totalLength / 1e9, position / 1e9));
+        setDiagnostics(String.format(Locale.US,
+                "parallel %dx%s", used, modeSuffix(state)));
     }
 
     /** Continues the open range from the current byte over one normal request. */
@@ -542,8 +758,16 @@ public final class ParallelRangeDataSource implements DataSource {
                 return;
             } catch (HttpDataSource.InvalidResponseCodeException e) {
                 // The server may still count the parallel requests for a moment.
-                if ((e.responseCode != 429 && e.responseCode != 503)
-                        || attempt >= MAX_REOPEN_ATTEMPTS) {
+                // A 403 here is usually that same burst: the chunk engine has
+                // just closed its sockets, and the server needs a beat to
+                // release them. Give it the same retry as an explicit rate
+                // limit, but a shorter one: a persistent 403 needs a fresh
+                // signed URL, which only the player's retry can resolve.
+                int limit = e.responseCode == 403
+                        ? MAX_FORBIDDEN_REOPEN_ATTEMPTS
+                        : MAX_REOPEN_ATTEMPTS;
+                if ((e.responseCode != 429 && e.responseCode != 503 && e.responseCode != 403)
+                        || attempt >= limit) {
                     closeSingleQuietly();
                     throw e;
                 }
@@ -603,32 +827,6 @@ public final class ParallelRangeDataSource implements DataSource {
         } catch (RuntimeException error) {
             Log.w(TAG, "Closing the single request failed", error);
         }
-    }
-
-    private static boolean suitable(DataSpec dataSpec) {
-        if (dataSpec.httpMethod != DataSpec.HTTP_METHOD_GET) {
-            return false;
-        }
-        // Only a whole-file progressive open is a video. HLS/DASH segments,
-        // playlists, keys and the Matroska cue probes do not carry both
-        // progressive flags and stay single: chunking a few-second segment
-        // only adds requests, and an HLS playlist or key is not a film. A
-        // bounded progressive request is never a film either.
-        if (dataSpec.length != C.LENGTH_UNSET
-                || (dataSpec.flags & PROGRESSIVE_FLAGS) != PROGRESSIVE_FLAGS) {
-            return false;
-        }
-        String scheme = dataSpec.uri.getScheme();
-        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
-            return false;
-        }
-        // A URL the 403 fallback learned must be served in bounded ranges is
-        // never chunked; the fallback already streams it in 1 MB pieces.
-        if (RangeFallbackDataSource.requiresBoundedRanges(dataSpec.uri)) {
-            return false;
-        }
-        UrlState state = URL_STATES.get(dataSpec.uri.toString());
-        return state == null || (!state.unsuitable && !state.parallelRefused);
     }
 
     private static UrlState urlState(Uri uri) {
@@ -746,6 +944,12 @@ public final class ParallelRangeDataSource implements DataSource {
         boolean running;
         int attempts;
         long notBefore;
+        /**
+         * The 403 shape this chunk's current request was made with. A refusal
+         * from an older shape must not advance the ladder: the new shape has
+         * not actually been tried yet. Guarded by the engine lock.
+         */
+        int requestStep;
 
         Chunk(long start, int length) {
             this.start = start;
@@ -807,6 +1011,18 @@ public final class ParallelRangeDataSource implements DataSource {
         private int running;
         private long lastCutAt;
         private int cuts;
+        private long lastForbiddenAt;
+        private int forbiddenBursts;
+        /** When the active 403 ladder first refused a request, 0 when none. */
+        private long firstForbiddenAt;
+        /** One same-shape retry is allowed after every shape has been refused. */
+        private boolean forbiddenRetryDone;
+        /** When the reader last found no bytes ready, 0 while it is being fed. */
+        private long starveAt;
+        private long fallbackAt;
+        private Chunk drainChunk;
+        private long drainFilled;
+        private long drainProgressAt;
         private boolean closed;
         @Nullable private String fallbackReason;
 
@@ -831,9 +1047,6 @@ public final class ParallelRangeDataSource implements DataSource {
                     if (readPosition >= end) {
                         return C.RESULT_END_OF_INPUT;
                     }
-                    if (fallbackReason != null) {
-                        throw new FallbackException(fallbackReason);
-                    }
                     Chunk head = chunks.peekFirst();
                     if (head != null) {
                         int offsetInChunk = (int) (readPosition - head.start);
@@ -849,6 +1062,7 @@ public final class ParallelRangeDataSource implements DataSource {
                             System.arraycopy(head.data, offsetInChunk, buffer, offset, count);
                             readPosition += count;
                             consumed += count;
+                            starveAt = 0;
                             if (readPosition >= head.end()) {
                                 chunks.pollFirst();
                                 windowBytes -= head.data.length;
@@ -857,7 +1071,58 @@ public final class ParallelRangeDataSource implements DataSource {
                             return count;
                         }
                     }
-                    schedule();
+                    if (fallbackReason != null) {
+                        // The chunks already downloaded are valid. Drain them
+                        // before reopening one stream so a failure does not
+                        // throw away the player's buffer. A worker that is
+                        // still making progress gets a bounded grace period;
+                        // one stuck on a dead socket stops the drain at once
+                        // instead of stalling playback for the full timeout.
+                        long now = System.currentTimeMillis();
+                        if (head == null) {
+                            throw new FallbackException(fallbackReason);
+                        }
+                        if (drainChunk != head) {
+                            // A new head starts its own progress window: the
+                            // previous chunk's byte count says nothing about
+                            // this one, and comparing them would call an
+                            // actively downloading chunk stalled.
+                            drainChunk = head;
+                            drainFilled = head.filled;
+                            drainProgressAt = now;
+                            if (fallbackAt == 0) {
+                                fallbackAt = now;
+                            }
+                        } else if (head.filled > drainFilled) {
+                            drainFilled = head.filled;
+                            drainProgressAt = now;
+                        }
+                        if (!head.running) {
+                            throw new FallbackException(fallbackReason);
+                        }
+                        if (now - drainProgressAt >= DRAIN_STALL_MS
+                                || now - fallbackAt >= DRAIN_TIMEOUT_MS) {
+                            throw new FallbackException(fallbackReason);
+                        }
+                    } else {
+                        long now = System.currentTimeMillis();
+                        if (firstForbiddenAt != 0) {
+                            if (starveAt == 0) {
+                                starveAt = now;
+                            } else if (now - starveAt >= FORBIDDEN_STALL_MS) {
+                                // The ladder is still trying request shapes,
+                                // but the player has run dry. Keeping playback
+                                // moving matters more than proving parallel:
+                                // one request takes over and the ladder resumes
+                                // on the next open.
+                                fallbackReason = "HTTP 403";
+                                lock.notifyAll();
+                            }
+                        } else {
+                            starveAt = 0;
+                        }
+                        schedule();
+                    }
                     try {
                         lock.wait(500);
                     } catch (InterruptedException interrupted) {
@@ -941,7 +1206,8 @@ public final class ParallelRangeDataSource implements DataSource {
         }
 
         private int connections() {
-            int limit = Math.min(MAX_CONNECTIONS, hostLimit.get());
+            int limit = Math.min(MAX_CONNECTIONS,
+                    Math.min(hostLimit.get(), state.connectionCap));
             int byWindow = (int) Math.max(1L, WINDOW_BYTES / CHUNK_CAP_BYTES);
             return Math.max(1, Math.min(limit, byWindow));
         }
@@ -964,16 +1230,36 @@ public final class ParallelRangeDataSource implements DataSource {
             try {
                 while (true) {
                     long from;
+                    long requestLength;
+                    boolean viaSingle;
                     synchronized (lock) {
                         if (closed) {
                             return;
                         }
                         from = chunk.start + chunk.filled;
+                        if (from >= chunk.end()) {
+                            return;
+                        }
+                        // The shape can change while this chunk is in flight: a
+                        // 403 on another socket may have taught the URL that
+                        // only 1 MB ranges, an open-ended range or the shared
+                        // HTTP/2 client are accepted. Read the whole shape and
+                        // the step it belongs to together, so a refusal from
+                        // an older shape is recognised as stale and cannot
+                        // advance the ladder without the new shape being tried.
+                        chunk.requestStep = state.forbiddenStep;
+                        viaSingle = state.chunkViaSingleFactory;
+                        if (state.openEndedChunks) {
+                            requestLength = C.LENGTH_UNSET;
+                        } else if (state.chunkRequestBytes > 0) {
+                            requestLength = Math.min(
+                                    chunk.end() - from, state.chunkRequestBytes);
+                        } else {
+                            requestLength = chunk.end() - from;
+                        }
                     }
-                    if (from >= chunk.end()) {
-                        return;
-                    }
-                    DataSource source = chunkFactory.createDataSource();
+                    DataSource source = (viaSingle
+                            ? singleFactory : chunkFactory).createDataSource();
                     for (TransferListener listener : transferListeners) {
                         source.addTransferListener(listener);
                     }
@@ -997,7 +1283,7 @@ public final class ParallelRangeDataSource implements DataSource {
                     try {
                         source.open(spec.buildUpon()
                                 .setPosition(from)
-                                .setLength(chunk.end() - from)
+                                .setLength(requestLength)
                                 .build());
                         if (managed.isClosed()) {
                             return;
@@ -1019,6 +1305,15 @@ public final class ParallelRangeDataSource implements DataSource {
                                 && range[2] != state.totalLength) {
                             fail("file size changed");
                             return;
+                        }
+                        synchronized (lock) {
+                            if (firstForbiddenAt != 0 && chunks.peekFirst() == chunk) {
+                                // The head request now succeeds with the
+                                // learned shape, so the ladder is over for
+                                // this stall and a slow read is not a 403.
+                                firstForbiddenAt = 0;
+                                starveAt = 0;
+                            }
                         }
                         long toRead = Math.min(chunk.end(), range[1] + 1L) - from;
                         readBody(source, chunk, buffer, toRead);
@@ -1115,7 +1410,7 @@ public final class ParallelRangeDataSource implements DataSource {
                     lastCutAt = now;
                     // Right after the switch the server may still count the
                     // single request that was just closed, so the first cut
-                    // keeps two connections.
+                    // keeps every request still working, never fewer than two.
                     int floor = cuts++ == 0 ? 2 : 1;
                     int working = Math.max(1, running);
                     int limit = lowerHostLimit(hostLimit, floor, working);
@@ -1131,12 +1426,58 @@ public final class ParallelRangeDataSource implements DataSource {
                 chunk.attempts = Math.min(chunk.attempts + 1, MAX_CHUNK_ATTEMPTS - 1);
                 return;
             } else if (status == 403) {
-                // The server refuses these chunk requests. Keep this URL on one
-                // stream and let the 403 fallback retry a bounded open at the
-                // exact byte where the chunks stopped. A different video has a
-                // different URL, so it still starts parallel.
-                state.parallelRefused = true;
-                fail("HTTP 403");
+                // A 403 is not proof that the server refuses parallel playback:
+                // it can be the single request that was just closed still
+                // counting against a connection limit, a large range, an
+                // open-ended range, or the HTTP/1.1 client. Retry the same URL
+                // with one new shape per burst, and only keep it single when
+                // every shape has been refused.
+                //
+                // A request made with an older shape can fail after the ladder
+                // has already moved on. Its 403 says nothing about the new
+                // shape, so it must not advance the ladder or exhaust it; it
+                // simply retries with the shape that is current now.
+                boolean currentShape = chunk.requestStep == state.forbiddenStep;
+                if (currentShape && firstForbiddenAt == 0) {
+                    firstForbiddenAt = now;
+                }
+                if (currentShape && now - lastForbiddenAt >= FORBIDDEN_BURST_MS) {
+                    lastForbiddenAt = now;
+                    forbiddenBursts++;
+                    String shape = advanceForbiddenShape(state, spec.uri, running);
+                    if (shape == null) {
+                        // Every shape has now been refused. One last refusal is
+                        // often the previous stream's sockets still counting,
+                        // so retry the final shape once before giving up on
+                        // parallel for this URL; the next open can still learn
+                        // from a different shape.
+                        if (!forbiddenRetryDone) {
+                            forbiddenRetryDone = true;
+                            Log.i(TAG, "Server answered 403; retrying the last shape once");
+                        } else {
+                            state.parallelRefused = true;
+                            Log.i(TAG, "Server answered 403; every request shape was refused");
+                            fail("HTTP 403");
+                            return;
+                        }
+                    } else if (forbiddenBursts > MAX_FORBIDDEN_BURSTS) {
+                        state.parallelRefused = true;
+                        Log.i(TAG, "Server answered 403; too many request shapes");
+                        fail("HTTP 403");
+                        return;
+                    } else {
+                        Log.i(TAG, "Server answered 403 at byte " + (chunk.start + chunk.filled)
+                                + "; retrying as " + shape);
+                        setDiagnostics(String.format(Locale.US,
+                                "parallel %dx%s", connections(), modeSuffix(state)));
+                    }
+                }
+                // The refused request is not a failed chunk: the same chunk
+                // continues with the current shape after the burst has cleared.
+                // Waiting just past the burst window makes the next refusal a
+                // new burst, so one shape is tried per retry, not one per two.
+                chunk.attempts = Math.min(chunk.attempts + 1, MAX_CHUNK_ATTEMPTS - 1);
+                chunk.notBefore = now + FORBIDDEN_BURST_MS + 100L;
                 return;
             } else if (status >= 400 && status < 500) {
                 fail("HTTP " + status);
