@@ -199,8 +199,10 @@ when the playing link is one of the movie's quality cards. The bare stream
    followed by ` 1MB ranges`, ` open-ended` or ` HTTP/2`.
 2. If it falls back, report the parenthesis, e.g.
    `single - fell back from parallel (HTTP 403)` or
-   `(server ignored the byte range)`. That reason is the evidence the next
-   build needs.
+   `(server ignored the byte range)`. After a later open the line can also be
+   `single - parallel refused` (every shape was refused) or
+   `single - URL connection limit` (only one socket was accepted). That reason
+   is the evidence the next build needs.
 3. Seek forward and back several times: no 403 card, playback resumes at the
    target.
 4. Change Quality twice, including down and back up.
@@ -217,8 +219,10 @@ when the playing link is one of the movie's quality cards. The bare stream
 
 ## 11. Release
 
-- Code commit: pending.
-- Release: pending.
+- Code commit `19253de`, annotated tag `v1.2.2`.
+- Release: https://github.com/aashish1332/Vega-tv/releases/tag/v1.2.2
 - Asset `VegaTV-1.2.2.apk`, 23,712,496 bytes, SHA-256
   `0A4A919D4BB4F850172C2B6EE79847892C57CB1670BC3488249080F51A69EFAB`.
+  GitHub reports the same `sha256:0a4a919d...69efab` digest for the uploaded
+  asset.
 - Device test (items 1–9) remains open; the release notes ask for it.
