@@ -99,13 +99,16 @@ fun EpisodeCard(
                     .background(MaterialTheme.colorScheme.surfaceVariant),
             ) {
                 val img = episode.image?.trim().orEmpty()
+                val imgRequest = remember(ctx, img) {
+                    ImageRequest.Builder(ctx)
+                        .data(img)
+                        .size(320, 180)
+                        .allowHardware(true)
+                        .build()
+                }
                 if (img.isNotBlank()) {
                     AsyncImage(
-                        model = ImageRequest.Builder(ctx)
-                            .data(img)
-                            .size(320, 180)
-                            .allowHardware(true)
-                            .build(),
+                        model = imgRequest,
                         contentDescription = label,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
@@ -233,13 +236,16 @@ fun ResumeCard(
                     .background(MaterialTheme.colorScheme.surfaceVariant),
             ) {
                 val img = poster?.trim().orEmpty()
+                val imgRequest = remember(ctx, img) {
+                    ImageRequest.Builder(ctx)
+                        .data(img)
+                        .size(440, 248)
+                        .allowHardware(true)
+                        .build()
+                }
                 if (img.isNotBlank()) {
                     AsyncImage(
-                        model = ImageRequest.Builder(ctx)
-                            .data(img)
-                            .size(440, 248)
-                            .allowHardware(true)
-                            .build(),
+                        model = imgRequest,
                         contentDescription = title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),

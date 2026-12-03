@@ -90,10 +90,16 @@ fun DetailScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 val poster = PlaybackSession.pendingPoster
+                // A value held across recompositions: this branch redraws on
+                // every detail-state change, and rebuilding the request each
+                // time is pure allocation (Coil compares models by value).
+                val backdrop = remember(ctx, poster) {
+                    ImageRequest.Builder(ctx).data(poster)
+                        .size(1280, 720).allowHardware(true).build()
+                }
                 if (poster.isNotBlank()) {
                     AsyncImage(
-                        model = ImageRequest.Builder(ctx).data(poster)
-                            .size(1280, 720).allowHardware(true).build(),
+                        model = backdrop,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
@@ -175,10 +181,13 @@ fun DetailScreen(
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     ) {
                         val bg = info.image.ifBlank { PlaybackSession.pendingPoster }
+                        val bgRequest = remember(ctx, bg) {
+                            ImageRequest.Builder(ctx).data(bg)
+                                .size(1280, 720).allowHardware(true).build()
+                        }
                         if (bg.isNotBlank()) {
                             AsyncImage(
-                                model = ImageRequest.Builder(ctx).data(bg)
-                                    .size(1280, 720).allowHardware(true).build(),
+                                model = bgRequest,
                                 contentDescription = info.title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),

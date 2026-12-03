@@ -62,6 +62,7 @@ import tv.vega.tv.data.history.WatchEntry
 import tv.vega.tv.data.history.WatchHistoryStore
 import tv.vega.tv.data.model.VegaPost
 import tv.vega.tv.data.model.identityKey
+import tv.vega.tv.data.providers.ProviderExtension
 import tv.vega.tv.player.PlaybackSession
 import tv.vega.tv.ui.common.ErrorScreen
 import tv.vega.tv.ui.common.LoadingScreen
@@ -116,77 +117,21 @@ fun HomeScreen(
     }
 
     Row(Modifier.fillMaxSize()) {
-        Column(
-            Modifier.width(176.dp).padding(start = 12.dp, top = 24.dp, end = 4.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                "Vega",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(start = 8.dp, bottom = 8.dp),
-            )
-            Button(onClick = { vm.setProviderFilter("") }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Home, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Home")
-            }
-            Button(onClick = vm::refresh, modifier = Modifier.fillMaxWidth()) {
-                // Progress lives inside the button so the action visibly did
-                // something even when the list underneath stays put.
-                if (refreshing) {
-                    VegaSpinner(diameter = 18.dp)
-                } else {
-                    Icon(Icons.Default.Sync, contentDescription = null)
-                }
-                Spacer(Modifier.width(8.dp))
-                Text(if (refreshing) "Refreshing…" else "Refresh")
-            }
-            Button(onClick = onOpenSearch, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Search, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Search")
-            }
-            Button(onClick = onOpenWatchlist, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.AutoMirrored.Filled.List, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Watchlist")
-            }
-            Button(onClick = onOpenExtensions, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Extension, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Providers")
-            }
-            Button(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Settings, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Settings")
-            }
-            // Provider separation: with several providers installed the home
-            // page gains a scope. "Home" above is the mixed/all view; picking a
-            // provider switches the app's active provider to it, so details,
-            // search and playback all run against what is being browsed.
-            if (installed.size > 1) {
-                Text(
-                    "Providers",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 8.dp, top = 14.dp),
-                )
-                installed.forEach { ext ->
-                    val ref = "${ext.source.author}:${ext.value}"
-                    ProviderButton(
-                        label = ext.display_name.ifBlank { ext.value },
-                        icon = ext.icon,
-                        selected = providerFilter == ref,
-                        onClick = { vm.setProviderFilter(ref) },
-                    )
-                }
-            }
-        }
+        // The rail is its own composable: catalog publishes land repeatedly
+        // while providers stream in, and rebuilding the sidebar (buttons plus
+        // provider icon decodes) on each of them is pure waste.
+        HomeSidebar(
+            installed = installed,
+            providerFilter = providerFilter,
+            refreshing = refreshing,
+            onHome = { vm.setProviderFilter("") },
+            onRefresh = vm::refresh,
+            onSearch = onOpenSearch,
+            onWatchlist = onOpenWatchlist,
+            onExtensions = onOpenExtensions,
+            onSettings = onOpenSettings,
+            onPickProvider = vm::setProviderFilter,
+        )
 
         when (val s = state) {
             is UiState.Loading -> LoadingScreen(Modifier.fillMaxSize())
@@ -354,6 +299,97 @@ fun HomeScreen(
     }
 }
 
+/**
+ * The left rail. Kept out of the feed's recomposition scope: catalog publishes
+ * can land several times while providers stream in, and the rail's buttons and
+ * provider icons have no reason to be revisited on any of them.
+ */
+@Composable
+private fun HomeSidebar(
+    installed: List<ProviderExtension>,
+    providerFilter: String,
+    refreshing: Boolean,
+    onHome: () -> Unit,
+    onRefresh: () -> Unit,
+    onSearch: () -> Unit,
+    onWatchlist: () -> Unit,
+    onExtensions: () -> Unit,
+    onSettings: () -> Unit,
+    onPickProvider: (String) -> Unit,
+) {
+    Column(
+        Modifier.width(176.dp).padding(start = 12.dp, top = 24.dp, end = 4.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            "Vega",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(start = 8.dp, bottom = 8.dp),
+        )
+        Button(onClick = onHome, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.Home, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Home")
+        }
+        Button(onClick = onRefresh, modifier = Modifier.fillMaxWidth()) {
+            // Progress lives inside the button so the action visibly did
+            // something even when the list underneath stays put.
+            if (refreshing) {
+                VegaSpinner(diameter = 18.dp)
+            } else {
+                Icon(Icons.Default.Sync, contentDescription = null)
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(if (refreshing) "Refreshing…" else "Refresh")
+        }
+        Button(onClick = onSearch, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.Search, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Search")
+        }
+        Button(onClick = onWatchlist, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.AutoMirrored.Filled.List, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Watchlist")
+        }
+        Button(onClick = onExtensions, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.Extension, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Providers")
+        }
+        Button(onClick = onSettings, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.Settings, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Settings")
+        }
+        // Provider separation: with several providers installed the home page
+        // gains a scope. "Home" above is the mixed/all view; picking a provider
+        // switches the app's active provider to it, so details, search and
+        // playback all run against what is being browsed.
+        if (installed.size > 1) {
+            Text(
+                "Providers",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 8.dp, top = 14.dp),
+            )
+            installed.forEach { ext ->
+                val ref = "${ext.source.author}:${ext.value}"
+                ProviderButton(
+                    label = ext.display_name.ifBlank { ext.value },
+                    icon = ext.icon,
+                    selected = providerFilter == ref,
+                    onClick = { onPickProvider(ref) },
+                )
+            }
+        }
+    }
+}
+
 /** Sidebar provider pick: logo plus a check for the scope Home is showing. */
 @Composable
 private fun ProviderButton(
@@ -367,6 +403,10 @@ private fun ProviderButton(
     // must use the surface color that belongs on that container.
     var focused by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
+    val iconRequest = remember(ctx, icon) {
+        ImageRequest.Builder(ctx).data(icon)
+            .size(80, 80).allowHardware(true).build()
+    }
     Button(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
@@ -379,8 +419,7 @@ private fun ProviderButton(
         ) {
             if (icon.isNotBlank()) {
                 AsyncImage(
-                    model = ImageRequest.Builder(ctx).data(icon)
-                        .size(80, 80).allowHardware(true).build(),
+                    model = iconRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

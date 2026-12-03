@@ -3,6 +3,7 @@ package tv.vega.tv.ui.home
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,10 +14,12 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import tv.vega.tv.AppVisibility
 import tv.vega.tv.data.ServiceLocator
 import tv.vega.tv.data.history.WatchEntry
 import tv.vega.tv.data.model.HomeRow
+import tv.vega.tv.data.model.VegaPost
 import tv.vega.tv.data.providers.ProviderExtension
 import tv.vega.tv.data.providers.WafCoordinator
 import tv.vega.tv.data.repo.CatalogResult
@@ -66,6 +69,14 @@ class HomeViewModel : ViewModel() {
 
     /** The in-flight catalog fetch; at most one may exist. */
     private var loadJob: Job? = null
+
+    /**
+     * The off-main mixed-feed build. Partial provider pages arrive faster than
+     * a full mixed rebuild, so publishes are conflated: each new snapshot
+     * cancels the previous build and only the newest sequence may land.
+     */
+    private var publishJob: Job? = null
+    private var publishSeq = 0L
 
     /** The provider switch in flight: cancelled when another one is picked. */
     private var switchJob: Job? = null
@@ -222,11 +233,15 @@ class HomeViewModel : ViewModel() {
      */
     fun cancelLoad() {
         cacheEpoch++
-        val jobs = listOfNotNull(autoRefreshJob, loadJob, switchJob, installedJob)
-        val wasLoading = jobs.any { it.isActive }
+        val jobs = listOfNotNull(autoRefreshJob, loadJob, switchJob, installedJob, publishJob)
+        // A publish build is not feed work to resume: only a real fetch/refresh
+        // should leave a load pending for when Home comes back.
+        val wasLoading = listOfNotNull(autoRefreshJob, loadJob, switchJob, installedJob)
+            .any { it.isActive }
         loadJob = null
         switchJob = null
         installedJob = null
+        publishJob = null
         stopAutoRefresh()
         jobs.forEach { it.cancel() }
         // A launch-time update or a six-hour pass is network + disk work that
@@ -304,6 +319,7 @@ class HomeViewModel : ViewModel() {
         switchJob?.cancel()
         switchJob = null
         loadJob?.cancel()
+        publishJob?.cancel()
         val epoch = ++cacheEpoch
         loadJob = viewModelScope.launch {
             if (spinner) _refreshing.value = true
@@ -393,10 +409,26 @@ class HomeViewModel : ViewModel() {
         switchJob?.cancel()
         loadJob?.cancel()
         loadJob = null
+        publishJob?.cancel()
         stopAutoRefresh()
         _refreshing.value = false
         if (ref.isBlank()) resetMixedOrder()
-        _state.value = visibleResult()?.let { UiState.Success(it) } ?: UiState.Loading
+        // A provider pick is a cache lookup and paints at once. The mixed page
+        // is a rebuild across every provider, so hand it to publishVisible()
+        // off the UI thread instead of freezing the frame the viewer just
+        // pressed. If nothing is cached yet, show the spinner immediately.
+        if (ref.isNotBlank()) {
+            _state.value = visibleResult()?.let { UiState.Success(it) } ?: UiState.Loading
+        } else {
+            val targets = mixedTargets()
+            if (targets.size <= 1) {
+                _state.value = visibleResult()?.let { UiState.Success(it) } ?: UiState.Loading
+            } else if (feedSnapshot(targets).isEmpty()) {
+                _state.value = UiState.Loading
+            } else {
+                publishVisible()
+            }
+        }
         switchJob = viewModelScope.launch {
             persistProviderFilter(ref)
             // Rapid switches must end with the last pick active, so check
@@ -417,7 +449,7 @@ class HomeViewModel : ViewModel() {
             if (ref.isBlank()) {
                 resetMixedOrder()
                 publishVisible()
-                if (visibleResult() == null && _installed.value.isNotEmpty()) {
+                if (visibleFeedMissing() && _installed.value.isNotEmpty()) {
                     switchJob = null
                     load()
                     return@launch
@@ -531,24 +563,69 @@ class HomeViewModel : ViewModel() {
         return ordered + targets.filter { it.ref !in orderedSet }
     }
 
-    private fun visibleResult(): CatalogResult? {
+    /**
+     * True when the visible scope has providers but no cached page to show.
+     * Cheap on purpose: callers use it to decide whether a real load is needed
+     * without paying for a mixed rebuild.
+     */
+    private fun visibleFeedMissing(): Boolean {
         val filter = _filter.value
-        return if (filter.isBlank()) buildMixedResult() else feedCache[filter]?.result
+        if (filter.isNotBlank()) return !feedCache.containsKey(filter)
+        val targets = mixedTargets()
+        return targets.isNotEmpty() && targets.none { feedCache.containsKey(it.ref) }
     }
 
-    private fun buildMixedResult(): CatalogResult? {
+    private fun visibleResult(): CatalogResult? {
+        val filter = _filter.value
+        if (filter.isNotBlank()) return feedCache[filter]?.result
         val targets = mixedTargets()
         if (targets.isEmpty()) return noProvidersResult()
         if (targets.size == 1) return feedCache[targets.first().ref]?.result
-        if (targets.none { feedCache.containsKey(it.ref) }) return null
+        val feeds = feedSnapshot(targets)
+        if (feeds.isEmpty()) return null
+        return buildMixedResult(targets, feeds)
+    }
+
+    /** Immutable view of the cached feeds for one mixed build. */
+    private fun feedSnapshot(targets: List<FeedTarget>): Map<String, CatalogResult> {
+        val feeds = LinkedHashMap<String, CatalogResult>(targets.size)
+        for (target in targets) feedCache[target.ref]?.let { feeds[target.ref] = it.result }
+        return feeds
+    }
+
+    /**
+     * Pure: only reads [targets] and [feeds], so it may run off the main
+     * thread. [isCancelled] lets a superseded background build stop early
+     * instead of finishing work whose result can no longer be published.
+     *
+     * A row whose posts all survive dedupe keeps the provider's own list
+     * instance. Compose then sees the same value and skips that rail instead
+     * of recomposing every card in it on each partial publish.
+     */
+    private fun buildMixedResult(
+        targets: List<FeedTarget>,
+        feeds: Map<String, CatalogResult>,
+        isCancelled: () -> Boolean = { false },
+    ): CatalogResult? {
+        if (targets.isEmpty()) return noProvidersResult()
+        if (targets.size == 1) return feeds[targets.first().ref]
+        if (feeds.isEmpty()) return null
         val seenTitles = HashSet<String>()
         val rows = mutableListOf<HomeRow>()
         for (target in targets) {
-            val feed = feedCache[target.ref] ?: continue
-            for (row in feed.result.rows) {
-                val posts = row.posts.filter {
-                    seenTitles.add(FamilyFilter.dedupeKey(it.title))
+            if (isCancelled()) return null
+            val feed = feeds[target.ref] ?: continue
+            for (row in feed.rows) {
+                val kept = ArrayList<VegaPost>(row.posts.size)
+                var removed = false
+                for (post in row.posts) {
+                    if (seenTitles.add(FamilyFilter.dedupeKey(post.title))) {
+                        kept += post
+                    } else {
+                        removed = true
+                    }
                 }
+                val posts = if (removed) kept else row.posts
                 if (posts.isEmpty() && row.error == null) continue
                 rows += HomeRow(
                     title = "${target.name} \u00B7 ${row.title}",
@@ -561,7 +638,7 @@ class HomeViewModel : ViewModel() {
         }
         if (rows.isEmpty()) {
             val diagnostic = targets.asSequence()
-                .mapNotNull { feedCache[it.ref]?.result?.diagnostic }
+                .mapNotNull { feeds[it.ref]?.diagnostic }
                 .firstOrNull()
             return CatalogResult(
                 diagnostic = diagnostic ?: "Provider returned an empty feed.",
@@ -574,8 +651,47 @@ class HomeViewModel : ViewModel() {
         )
     }
 
+    /**
+     * Publish what the viewer should see. Single-provider and filtered views
+     * are a cached value; the mixed page is a full rebuild across every cached
+     * provider, so it runs on a worker and only the newest snapshot wins.
+     */
     private fun publishVisible() {
-        val result = visibleResult() ?: return
+        val filter = _filter.value
+        if (filter.isNotBlank()) {
+            val result = feedCache[filter]?.result ?: return
+            applyPublish(result)
+            return
+        }
+        val targets = mixedTargets()
+        if (targets.isEmpty()) {
+            applyPublish(noProvidersResult())
+            return
+        }
+        if (targets.size == 1) {
+            val result = feedCache[targets.first().ref]?.result ?: return
+            applyPublish(result)
+            return
+        }
+        val feeds = feedSnapshot(targets)
+        if (feeds.isEmpty()) return
+        val epoch = cacheEpoch
+        val seq = ++publishSeq
+        val baseline = _state.value
+        publishJob?.cancel()
+        publishJob = viewModelScope.launch(Dispatchers.Default) {
+            val result = buildMixedResult(targets, feeds) { !isActive } ?: return@launch
+            // The expensive comparison happens here, not on the UI thread.
+            if (baseline is UiState.Success && baseline.data == result) return@launch
+            withContext(Dispatchers.Main.immediate) {
+                if (seq == publishSeq && epoch == cacheEpoch && _filter.value.isBlank()) {
+                    _state.value = UiState.Success(result)
+                }
+            }
+        }
+    }
+
+    private fun applyPublish(result: CatalogResult) {
         val current = _state.value
         if (current is UiState.Success && current.data == result) return
         _state.value = UiState.Success(result)
@@ -672,12 +788,15 @@ class HomeViewModel : ViewModel() {
 
     private fun pauseFeedWork(teardown: Boolean) {
         cacheEpoch++
-        val jobs = listOfNotNull(autoRefreshJob, loadJob, switchJob, installedJob)
-        val wasLoading = jobs.any { it.isActive }
+        val jobs = listOfNotNull(autoRefreshJob, loadJob, switchJob, installedJob, publishJob)
+        // A publish build is not feed work to resume (see cancelLoad).
+        val wasLoading = listOfNotNull(autoRefreshJob, loadJob, switchJob, installedJob)
+            .any { it.isActive }
         autoRefreshJob = null
         loadJob = null
         switchJob = null
         installedJob = null
+        publishJob = null
         jobs.forEach { it.cancel() }
         val wasStarting = startupJob?.isActive == true
         startupJob?.cancel()

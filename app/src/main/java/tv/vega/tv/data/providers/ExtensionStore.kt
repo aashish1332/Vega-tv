@@ -70,10 +70,15 @@ class ExtensionStore(private val context: Context) {
 
     // -- installed / available --
     suspend fun installed(): List<ProviderExtension> =
-        context.extStore.data.map { it[installedKey]?.let { s -> runCatching { json.decodeFromString<List<ProviderExtension>>(s) }.getOrNull() } ?: emptyList() }.first()
+        context.extStore.data.map { p ->
+            val list = p[installedKey]
+                ?.let { s -> runCatching { json.decodeFromString<List<ProviderExtension>>(s) }.getOrNull() }
+                .orEmpty()
+            ProviderPolicy.filter(list)
+        }.first()
 
     suspend fun setInstalled(list: List<ProviderExtension>) {
-        context.extStore.edit { it[installedKey] = json.encodeToString(list) }
+        context.extStore.edit { it[installedKey] = json.encodeToString(ProviderPolicy.filter(list)) }
     }
 
     /** Active provider ref "author:value" (mirrors contentStore.provider). */
@@ -85,6 +90,7 @@ class ExtensionStore(private val context: Context) {
     }
 
     suspend fun install(ext: ProviderExtension) {
+        if (ProviderPolicy.isBlocked(ext)) return
         val cur = installed().toMutableList()
         val i = cur.indexOfFirst { it.value == ext.value && it.source.author == ext.source.author }
         val now = System.currentTimeMillis()
@@ -104,21 +110,30 @@ class ExtensionStore(private val context: Context) {
 
     suspend fun available(author: String): List<ProviderExtension> =
         context.extStore.data.map { p ->
-            p[stringPreferencesKey(availPrefix + author)]?.let { s -> runCatching { json.decodeFromString<List<ProviderExtension>>(s) }.getOrNull() } ?: emptyList()
+            val list = p[stringPreferencesKey(availPrefix + author)]
+                ?.let { s -> runCatching { json.decodeFromString<List<ProviderExtension>>(s) }.getOrNull() }
+                .orEmpty()
+            ProviderPolicy.filter(list)
         }.first()
 
     suspend fun setAvailable(author: String, list: List<ProviderExtension>) {
-        context.extStore.edit { it[stringPreferencesKey(availPrefix + author)] = json.encodeToString(list) }
+        context.extStore.edit {
+            it[stringPreferencesKey(availPrefix + author)] = json.encodeToString(ProviderPolicy.filter(list))
+        }
     }
 
     suspend fun manifestCache(author: String): List<ProviderExtension> =
         context.extStore.data.map { p ->
-            p[stringPreferencesKey(manifestPrefix + author)]?.let { s -> runCatching { json.decodeFromString<List<ProviderExtension>>(s) }.getOrNull() } ?: emptyList()
+            val list = p[stringPreferencesKey(manifestPrefix + author)]
+                ?.let { s -> runCatching { json.decodeFromString<List<ProviderExtension>>(s) }.getOrNull() }
+                .orEmpty()
+            ProviderPolicy.filter(list)
         }.first()
 
     suspend fun setManifestCache(author: String, list: List<ProviderExtension>) {
+        val filtered = ProviderPolicy.filter(list)
         context.extStore.edit {
-            it[stringPreferencesKey(manifestPrefix + author)] = json.encodeToString(list)
+            it[stringPreferencesKey(manifestPrefix + author)] = json.encodeToString(filtered)
             it[longPreferencesKey(manifestTimePrefix + author)] = System.currentTimeMillis()
         }
     }

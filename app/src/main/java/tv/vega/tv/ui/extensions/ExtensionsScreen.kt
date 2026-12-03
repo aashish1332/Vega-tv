@@ -591,13 +591,18 @@ private fun ExtRow(
        does this, or the user is picking a provider blind. */
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (ext.icon.isNotBlank()) {
-            AsyncImage(
-                model = ImageRequest.Builder(ctx).data(ext.icon)
+            // Held across recompositions: focus moving down this list must not
+            // rebuild the request on every focus change.
+            val iconRequest = remember(ctx, ext.icon) {
+                ImageRequest.Builder(ctx).data(ext.icon)
                     // Decoded small and fixed: these are 1–2 KB provider marks
                     // in a scrolling list, and a full-size decode per row is
                     // what makes a list of providers stutter on weak TV
-                    // hardware. The shared ImageLoader fades them in briefly.
-                    .size(96, 96).allowHardware(true).build(),
+                    // hardware.
+                    .size(96, 96).allowHardware(true).build()
+            }
+            AsyncImage(
+                model = iconRequest,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

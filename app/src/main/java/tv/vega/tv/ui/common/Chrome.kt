@@ -1,5 +1,6 @@
 package tv.vega.tv.ui.common
 
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -24,7 +25,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,7 +45,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import androidx.tv.material3.Button
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
@@ -150,14 +149,21 @@ fun LoadingScreen(modifier: Modifier = Modifier) {
  */
 @Composable
 fun VegaSpinner(modifier: Modifier = Modifier, diameter: Dp = 48.dp) {
-    var angle by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(Unit) {
-        while (isActive) {
-            delay(16)
-            angle = (angle + 6f) % 360f
-        }
-    }
-    Canvas(modifier.size(diameter)) {
+    // The angle is read inside graphicsLayer, i.e. in the draw phase. A
+    // spinning spinner therefore costs one layer transform per frame instead
+    // of a recomposition plus a full Canvas re-record, which matters most on
+    // the boxes where a spinner is on screen during a slow provider call.
+    val transition = rememberInfiniteTransition(label = "spinner")
+    val angle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 960, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "spinnerAngle",
+    )
+    Canvas(modifier.size(diameter).graphicsLayer { rotationZ = angle }) {
         val stroke = 4.dp.toPx()
         val inset = stroke / 2f
         drawCircle(
@@ -167,7 +173,7 @@ fun VegaSpinner(modifier: Modifier = Modifier, diameter: Dp = 48.dp) {
         )
         drawArc(
             color = VegaPrimary,
-            startAngle = angle,
+            startAngle = 0f,
             sweepAngle = 90f,
             useCenter = false,
             topLeft = Offset(inset, inset),

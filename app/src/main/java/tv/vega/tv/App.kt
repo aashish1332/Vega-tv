@@ -27,8 +27,11 @@ class App : Application(), ImageLoaderFactory {
     /**
      * One image pipeline for the whole app. Weak-TV tuning: a bounded bitmap
      * cache (a rail that scrolls back must never re-decode, but low-RAM boxes
-     * cannot hold an unbounded one), a disk cache so posters survive process
-     * death, and a short crossfade so late images fade in instead of popping.
+     * cannot hold an unbounded one) and a disk cache so posters survive process
+     * death. No global crossfade: it animates a layer for every image that
+     * arrives, so a row of six posters cost six concurrent fades on a weak GPU
+     * and delayed the first frame. Memory-cache hits paint instantly anyway;
+     * the card/hero requests that want a fade can opt into one.
      */
     override fun newImageLoader(): ImageLoader =
         ImageLoader.Builder(this)
@@ -43,6 +46,5 @@ class App : Application(), ImageLoaderFactory {
                     .maxSizeBytes(96L * 1024 * 1024)
                     .build()
             }
-            .crossfade(true)
             .build()
 }

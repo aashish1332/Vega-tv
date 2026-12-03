@@ -50,6 +50,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -136,6 +138,37 @@ private const val UI_TICK_MS = 200L
 private const val SEEK_STEP_MS = 10_000L
 private const val AUTO_NEXT_SECONDS = 8
 private const val MIN_TRACK = 0.001f
+
+/**
+ * Timeline values owned by the chrome clock. They are read only where they are
+ * drawn (scrubber, stats overlay), never at the player root: a 5 Hz position
+ * update must not recompose the surface and re-apply frame-rate/subtitle
+ * settings through the AndroidView update block.
+ *
+ * @Stable because every public property is snapshot-backed: a write notifies
+ * composition, and the identity equals is consistent. Without it the whole
+ * chrome would be inferred unstable and re-composed for every parent pass.
+ */
+@Stable
+private class PlayerClock {
+    var positionMs by mutableLongStateOf(0L)
+    var durationMs by mutableLongStateOf(1L)
+    var bufferedMs by mutableLongStateOf(0L)
+}
+
+/**
+ * Values of the "Stats for nerds" panel. Same rule as [PlayerClock]: the panel
+ * reads them, the player root never does. Dropped-frame callbacks can arrive in
+ * bursts during jank, and a root-level state read there would recompose the
+ * surface (and re-run its AndroidView update) for every burst.
+ */
+@Stable
+private class PlayerStats {
+    var video by mutableStateOf("")
+    var audio by mutableStateOf("")
+    var dropped by mutableIntStateOf(0)
+    var source by mutableStateOf("one connection")
+}
 
 private data class Skip(val title: String, val fromMs: Long, val toMs: Long)
 
@@ -263,9 +296,9 @@ fun PlayerScreen(
 
     var menuOpen by remember { mutableStateOf(false) }
     var menuTab by remember { mutableStateOf(0) } // 0 server 1 quality 2 audio 3 subs 4 speed
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(1L) }
-    var bufferedMs by remember { mutableLongStateOf(0L) }
+    // The timeline lives in one holder so only the scrubber/stats subtree reads
+    // it; the player root and the video surface stay out of the 5 Hz updates.
+    val clock = remember { PlayerClock() }
     var resizeMode by remember {
         mutableStateOf(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT)
     }
@@ -277,13 +310,10 @@ fun PlayerScreen(
     var isPlayingNow by remember { mutableStateOf(true) }
     var speedNow by remember { mutableFloatStateOf(1f) }
 
-    // "Stats for nerds" overlay (INFO key / MENU ▸ Stats).
+    // "Stats for nerds" overlay (INFO key / MENU ▸ Stats). The values live in
+    // a holder read only by the panel, never at this root.
     var statsOpen by remember { mutableStateOf(false) }
-    var statsVideo by remember { mutableStateOf("") }
-    var statsAudio by remember { mutableStateOf("") }
-    var statsDropped by remember { mutableIntStateOf(0) }
-    // Live data-source decision (single vs parallel) for the Stats overlay.
-    var statsSource by remember { mutableStateOf("one connection") }
+    val stats = remember { PlayerStats() }
     // The seek-burst accumulator must outlive the key-handler effect: that
     // effect is re-keyed the moment the UI shows, and a job owned by it would
     // be cancelled mid-flight — the seek from the very keypress that revealed
@@ -617,7 +647,7 @@ fun PlayerScreen(
                 droppedFrames: Int,
                 elapsedMs: Long,
             ) {
-                statsDropped = droppedFrames
+                stats.dropped = droppedFrames
             }
 
             // The forensic trail for decoder-level failures: when a hardware
@@ -1000,53 +1030,53 @@ fun PlayerScreen(
         while (isActive) {
             delay(UI_TICK_MS)
             if (showUI || menuOpen || statsOpen) {
-                positionMs = player.currentPosition.coerceAtLeast(0L)
+                clock.positionMs = player.currentPosition.coerceAtLeast(0L)
                 val d = player.duration
-                if (d > 0) durationMs = d
-                bufferedMs = player.bufferedPosition
+                if (d > 0) clock.durationMs = d
+                clock.bufferedMs = player.bufferedPosition
                 speedNow = player.playbackParameters.speed
-                // Stats overlay, only rebuilt into state when the text actually
-                // changes, so a 60 fps decode does not recompose the chrome.
-                val vf = player.videoFormat
-                val vLine = vf?.let { f ->
-                    buildString {
-                        if (f.width > 0 && f.height > 0) append("${f.width}×${f.height}")
-                        if (f.frameRate > 0f) {
-                            if (isNotEmpty()) append(" · ")
-                            append("${f.frameRate.toInt()} fps")
+                // Stats values are polled only while the panel is up. They are
+                // read solely by StatsOverlay; polling them for a merely
+                // visible chrome would keep writing state nothing displays.
+                if (statsOpen) {
+                    val vf = player.videoFormat
+                    stats.video = vf?.let { f ->
+                        buildString {
+                            if (f.width > 0 && f.height > 0) append("${f.width}×${f.height}")
+                            if (f.frameRate > 0f) {
+                                if (isNotEmpty()) append(" · ")
+                                append("${f.frameRate.toInt()} fps")
+                            }
+                            f.sampleMimeType?.let {
+                                if (isNotEmpty()) append(" · ")
+                                append(it.substringAfter('/'))
+                            }
+                            if (f.bitrate > 0) {
+                                if (isNotEmpty()) append(" · ")
+                                append("${f.bitrate / 1000} kbps")
+                            }
                         }
-                        f.sampleMimeType?.let {
-                            if (isNotEmpty()) append(" · ")
-                            append(it.substringAfter('/'))
+                    }.orEmpty()
+                    val af = player.audioFormat
+                    stats.audio = af?.let { f ->
+                        buildString {
+                            f.sampleMimeType?.let { append(it.substringAfter('/')) }
+                            if (f.channelCount > 0) {
+                                if (isNotEmpty()) append(" · ")
+                                append("${f.channelCount}ch")
+                            }
+                            if (f.sampleRate > 0) {
+                                if (isNotEmpty()) append(" · ")
+                                append("${f.sampleRate / 1000} kHz")
+                            }
+                            if (f.bitrate > 0) {
+                                if (isNotEmpty()) append(" · ")
+                                append("${f.bitrate / 1000} kbps")
+                            }
                         }
-                        if (f.bitrate > 0) {
-                            if (isNotEmpty()) append(" · ")
-                            append("${f.bitrate / 1000} kbps")
-                        }
-                    }
-                }.orEmpty()
-                if (vLine != statsVideo) statsVideo = vLine
-                val af = player.audioFormat
-                val aLine = af?.let { f ->
-                    buildString {
-                        f.sampleMimeType?.let { append(it.substringAfter('/')) }
-                        if (f.channelCount > 0) {
-                            if (isNotEmpty()) append(" · ")
-                            append("${f.channelCount}ch")
-                        }
-                        if (f.sampleRate > 0) {
-                            if (isNotEmpty()) append(" · ")
-                            append("${f.sampleRate / 1000} kHz")
-                        }
-                        if (f.bitrate > 0) {
-                            if (isNotEmpty()) append(" · ")
-                            append("${f.bitrate / 1000} kbps")
-                        }
-                    }
-                }.orEmpty()
-                if (aLine != statsAudio) statsAudio = aLine
-                val src = tv.vega.tv.player.ParallelRangeDataSource.diagnostics()
-                if (src != statsSource) statsSource = src
+                    }.orEmpty()
+                    stats.source = tv.vega.tv.player.ParallelRangeDataSource.diagnostics()
+                }
             }
             isPlayingNow = player.isPlaying
             // Continue Watching can enter with no rebuilt episode list; the
@@ -1283,6 +1313,13 @@ fun PlayerScreen(
             0L
         }
     }
+    // Only the threshold matters to the UI. Reading the raw seconds at the
+    // chrome call site would recompose the whole player (and its surface
+    // update) once a second for the entire stall; the derived boolean flips
+    // exactly twice. Keyed on the link: `bufferingFor` is itself re-remembered
+    // per link, and an unkeyed derived state would keep observing the dead
+    // state object after a server switch.
+    val bufferingSlow by remember(sel?.link) { derivedStateOf { bufferingFor > 6 } }
     // Do not reveal the chrome when a buffer crosses the slow-server
     // threshold: it used to pop up just as the stall ended (the tick
     // that noticed 6s often lands after READY), covering the resumed
@@ -1341,19 +1378,14 @@ fun PlayerScreen(
                 ?: PlaybackSession.pendingEpisodeTitle
         },
         serverLabel = sel?.let { streamLabel(it) }.orEmpty(),
-        positionMs = positionMs,
-        durationMs = durationMs,
-        bufferedMs = bufferedMs,
+        clock = clock,
         skips = skips,
         isBuffering = stalledSince != 0L,
-        bufferingSlow = bufferingFor > 6,
+        bufferingSlow = bufferingSlow,
         isPlaying = isPlayingNow,
         speed = speedNow,
         statsOpen = statsOpen,
-        statsVideo = statsVideo,
-        statsAudio = statsAudio,
-        statsDropped = statsDropped,
-        statsSource = statsSource,
+        stats = stats,
         onToggleStats = { statsOpen = !statsOpen; touch() },
         hasNext = hasNext,
         hasPrev = hasPrev,
@@ -1541,19 +1573,16 @@ private fun PlayerChrome(
     title: String,
     episodeLabel: String,
     serverLabel: String,
-    positionMs: Long,
-    durationMs: Long,
-    bufferedMs: Long,
+    /** Timeline holder; read only by the scrubber and stats panel. */
+    clock: PlayerClock,
     skips: List<Skip>,
     isBuffering: Boolean,
     bufferingSlow: Boolean,
     isPlaying: Boolean,
     speed: Float,
     statsOpen: Boolean,
-    statsVideo: String,
-    statsAudio: String,
-    statsDropped: Int,
-    statsSource: String,
+    /** Stats panel values; read only inside [StatsOverlay]. */
+    stats: PlayerStats,
     onToggleStats: () -> Unit,
     hasNext: Boolean,
     hasPrev: Boolean,
@@ -1814,16 +1843,11 @@ private fun PlayerChrome(
         // watch, like VLC's info pane, not chrome to be hidden after 5s.
         if (statsOpen) {
             StatsOverlay(
-                video = statsVideo,
-                audio = statsAudio,
-                dropped = statsDropped,
-                positionMs = positionMs,
-                durationMs = durationMs,
-                bufferedMs = bufferedMs,
+                stats = stats,
+                clock = clock,
                 speed = speed,
                 resizeMode = resizeMode,
                 serverLabel = serverLabel,
-                source = statsSource,
                 modifier = Modifier.align(Alignment.BottomStart)
                     .padding(start = 28.dp, bottom = if (showUI) 150.dp else 24.dp),
             )
@@ -1860,9 +1884,7 @@ private fun PlayerChrome(
                         .onFocusEvent { trackControlFocus(it.hasFocus) },
                 )
                 PlayerBottomControls(
-                    positionMs = positionMs,
-                    durationMs = durationMs,
-                    bufferedMs = bufferedMs,
+                    clock = clock,
                     skips = skips,
                     speed = speed,
                     qualityLabel = currentQuality,
@@ -2075,9 +2097,7 @@ private fun PlayerCenterControls(
  */
 @Composable
 private fun PlayerBottomControls(
-    positionMs: Long,
-    durationMs: Long,
-    bufferedMs: Long,
+    clock: PlayerClock,
     skips: List<Skip>,
     speed: Float,
     qualityLabel: String,
@@ -2097,9 +2117,7 @@ private fun PlayerBottomControls(
 ) {
     Column(modifier.fillMaxWidth().padding(horizontal = 28.dp).padding(bottom = 24.dp)) {
         PlayerScrubber(
-            positionMs = positionMs,
-            durationMs = durationMs,
-            bufferedMs = bufferedMs,
+            clock = clock,
             skips = skips,
             onScrubberFocus = onScrubberFocus,
         )
@@ -2206,13 +2224,17 @@ private fun PlayerBottomControls(
  */
 @Composable
 private fun PlayerScrubber(
-    positionMs: Long,
-    durationMs: Long,
-    bufferedMs: Long,
+    clock: PlayerClock,
     skips: List<Skip>,
     onScrubberFocus: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // Reading the clock here is deliberate: this subtree is the only part of
+    // the chrome that must follow the play head, so the 200ms tick invalidates
+    // it alone.
+    val positionMs = clock.positionMs
+    val durationMs = clock.durationMs
+    val bufferedMs = clock.bufferedMs
     val hasDuration = durationMs > 0
     val playFraction = if (hasDuration) {
         (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
@@ -2507,18 +2529,22 @@ private fun SeekOsdBadge(osd: SeekOsd, modifier: Modifier = Modifier) {
 /** "Stats for nerds": what is actually playing, in one small panel. */
 @Composable
 private fun StatsOverlay(
-    video: String,
-    audio: String,
-    dropped: Int,
-    positionMs: Long,
-    durationMs: Long,
-    bufferedMs: Long,
+    stats: PlayerStats,
+    clock: PlayerClock,
     speed: Float,
     resizeMode: Int,
     serverLabel: String,
-    source: String,
     modifier: Modifier = Modifier,
 ) {
+    // Read here, not at the player root: a dropped-frame burst must invalidate
+    // this panel, never the video surface behind it.
+    val video = stats.video
+    val audio = stats.audio
+    val dropped = stats.dropped
+    val source = stats.source
+    val positionMs = clock.positionMs
+    val durationMs = clock.durationMs
+    val bufferedMs = clock.bufferedMs
     Column(
         modifier
             .clip(RoundedCornerShape(12.dp))

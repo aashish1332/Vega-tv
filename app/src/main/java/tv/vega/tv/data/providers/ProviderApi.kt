@@ -28,7 +28,7 @@ class ProviderApi(
     suspend fun refreshManifest(source: ProviderSource, force: Boolean = false): List<ProviderExtension> =
         withContext(Dispatchers.IO) {
             if (!force && !store.manifestExpired(source.author)) {
-                val cached = store.manifestCache(source.author)
+                val cached = ProviderPolicy.filter(store.manifestCache(source.author))
                 if (cached.isNotEmpty()) return@withContext cached
             }
             // Custom sources carry their own manifestUrl (".../custom.json"
@@ -60,6 +60,9 @@ class ProviderApi(
                         path = it.path?.takeIf { p -> p.isNotEmpty() },
                     )
                 }
+                // Filter before caching so an adult entry cannot come back on
+                // the next launch or be installed from the Providers screen.
+                .filterNot { ProviderPolicy.isBlocked(it) }
             store.setManifestCache(source.author, list)
             store.setAvailable(source.author, list.filter { !it.disabled })
             list

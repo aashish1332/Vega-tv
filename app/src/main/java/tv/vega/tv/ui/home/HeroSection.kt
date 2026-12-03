@@ -51,6 +51,13 @@ fun HeroSection(
 ) {
     val ctx = LocalContext.current
     val playFocus = remember { FocusRequester() }
+    val heroRequest = remember(ctx, item.image) {
+        ImageRequest.Builder(ctx)
+            .data(item.image)
+            .size(1280, 720)
+            .allowHardware(true)
+            .build()
+    }
     LaunchedEffect(autoFocus) {
         if (autoFocus) runCatching { playFocus.requestFocus() }
     }
@@ -63,11 +70,7 @@ fun HeroSection(
     ) {
         if (item.image.isNotBlank()) {
             AsyncImage(
-                model = ImageRequest.Builder(ctx)
-                    .data(item.image)
-                    .size(1280, 720)
-                    .allowHardware(true)
-                    .build(),
+                model = heroRequest,
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize(),

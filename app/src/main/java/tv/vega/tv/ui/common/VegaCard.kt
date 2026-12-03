@@ -39,8 +39,8 @@ import tv.vega.tv.ui.theme.VegaPrimary
  * - No BlurView: tag is opaque scrim (one layer, no GPU blur pass).
  * - No FadeInDown per card: only tv-material focus scale (1.05, one layer).
  * - No shadow/elevation: hairline resting border + 2dp focused border.
- * - Coil downsampled at decode to the card's shape; crossfade comes from the
- *   shared ImageLoader (memory-cache hits still show instantly).
+ * - Coil downsampled at decode to the card's shape; no crossfade, because a
+ *   row of posters would otherwise run a fade per tile on a weak GPU.
  */
 @Composable
 fun VegaCard(
@@ -76,17 +76,25 @@ fun VegaCard(
         val wide = aspectRatio >= 1f
         val decodeW = if (wide) 640 else 300
         val decodeH = if (wide) 360 else 450
+        val posterUrl = poster
+        // Focus changes recompose this card (the marquee is focus-driven). One
+        // request value keeps that path from rebuilding the request and its
+        // listener graph; Coil's model equality is value-based, so the load is
+        // stable whether or not the instance is reused.
+        val request = remember(ctx, posterUrl, decodeW, decodeH) {
+            ImageRequest.Builder(ctx)
+                .data(posterUrl)
+                .size(decodeW, decodeH)
+                .allowHardware(true)
+                .build()
+        }
         Box(
             Modifier.fillMaxWidth().aspectRatio(aspectRatio)
                 .background(MaterialTheme.colorScheme.surfaceVariant),
         ) {
             if (!poster.isNullOrBlank()) {
                 AsyncImage(
-                    model = ImageRequest.Builder(ctx)
-                        .data(poster)
-                        .size(decodeW, decodeH)
-                        .allowHardware(true)
-                        .build(),
+                    model = request,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

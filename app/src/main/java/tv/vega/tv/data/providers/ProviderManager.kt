@@ -103,7 +103,7 @@ class ProviderManager(appContext: Context) {
                 return@withLock UpdateReport(checkedSources = 0, updated = 0, failed = 0, skipped = true)
             }
             val sources = store.sources()
-            val installed = store.installed()
+            val installed = ProviderPolicy.filter(store.installed())
             var checked = 0
             var updated = 0
             var failed = 0
@@ -200,7 +200,7 @@ class ProviderManager(appContext: Context) {
 
     suspend fun active(): Active? = withContext(Dispatchers.IO) {
         val ref = store.activeRef() ?: return@withContext null
-        val installed = store.installed()
+        val installed = ProviderPolicy.filter(store.installed())
         val ext = installed.firstOrNull { "${it.source.author}:${it.value}" == ref }
             ?: return@withContext null
         val src = store.sources().firstOrNull { it.author == ext.source.author }
@@ -209,6 +209,7 @@ class ProviderManager(appContext: Context) {
     }
 
     suspend fun setActive(ext: ProviderExtension) {
+        if (ProviderPolicy.isBlocked(ext)) return
         store.setActiveRef("${ext.source.author}:${ext.value}")
     }
 
@@ -223,7 +224,7 @@ class ProviderManager(appContext: Context) {
      */
     suspend fun activate(ref: String) = withContext(Dispatchers.IO) {
         if (ref.isBlank()) return@withContext
-        val installed = store.installed()
+        val installed = ProviderPolicy.filter(store.installed())
         val ext = installed.firstOrNull { "${it.source.author}:${it.value}" == ref }
             ?: installed.firstOrNull { it.value == ref }
             ?: return@withContext
@@ -231,7 +232,8 @@ class ProviderManager(appContext: Context) {
     }
 
     /** Every installed provider (the sidebar lists them for switching). */
-    suspend fun installed(): List<ProviderExtension> = withContext(Dispatchers.IO) { store.installed() }
+    suspend fun installed(): List<ProviderExtension> =
+        withContext(Dispatchers.IO) { ProviderPolicy.filter(store.installed()) }
 
     /**
      * Installed providers paired with their source, ordered for a multi-provider
@@ -244,7 +246,7 @@ class ProviderManager(appContext: Context) {
     suspend fun searchTargets(): List<Active> = withContext(Dispatchers.IO) {
         ensureSeeded()
         val sources = store.sources().associateBy { it.author }
-        val targets = store.installed().mapNotNull { ext ->
+        val targets = ProviderPolicy.filter(store.installed()).mapNotNull { ext ->
             sources[ext.source.author]?.let { Active(ext, it) }
         }
         val activeRef = store.activeRef()
@@ -311,6 +313,7 @@ class ProviderManager(appContext: Context) {
     }
 
     suspend fun install(ext: ProviderExtension) {
+        if (ProviderPolicy.isBlocked(ext)) return
         val src = store.sources().firstOrNull { it.author == ext.source.author }
             ?: error("Unknown source ${ext.source.author}")
         api.downloadModules(src, ext)
