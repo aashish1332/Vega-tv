@@ -136,3 +136,12 @@ loop:
 5. If a specific server still fails, capture logcat lines tagged
    `VegaParallelStream` plus the Stats line. Those lines name the shape the
    server refused, which is the only missing piece for that host.
+
+## 5. Release
+
+- Code commit `3bdc326`, annotated tag `v1.2.4`.
+- Release: https://github.com/aashish1332/Vega-tv/releases/tag/v1.2.4
+- Asset `VegaTV-1.2.4.apk`, **23,679,284 bytes**, SHA-256
+  `2B35A0D6219343B30CBB844218135E5B2B7CB51661757D7B4482EF50C5F88566`.
+  GitHub's asset digest matches.
+- Install over 1.2.3: same signing key, versionCode 16.
