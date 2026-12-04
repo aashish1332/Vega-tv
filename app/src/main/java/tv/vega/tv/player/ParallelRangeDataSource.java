@@ -59,11 +59,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 503 lowers the connection count for that host. A server that ignores a range
  * is marked unsuitable and the open falls back to one request. A 403 on a
  * chunk is not taken as proof that the server refuses parallel playback: the
- * same URL is retried with three sockets, then two, then a 1 MB bounded range,
- * then an open-ended range, then the shared HTTP/2 client, and finally one
- * socket. Only when every shape is refused does that URL stay on one bounded
- * stream for the rest of the session; a new video has a new URL and starts
- * parallel again. Query strings are never logged.
+ * same URL is retried with a 1 MB bounded range, then with only the
+ * connections that are still working, then with an open-ended range, then with
+ * the shared HTTP/2 client, and finally with one socket. Only when every shape
+ * is refused, or the player has been starved for four seconds while the ladder
+ * retried, does that URL stay on one bounded stream for the rest of the
+ * session; a new video has a new URL and starts parallel again. Query strings
+ * are never logged.
  */
 public final class ParallelRangeDataSource implements DataSource {
     private static final String TAG = "VegaParallelStream";
@@ -208,8 +210,10 @@ public final class ParallelRangeDataSource implements DataSource {
         volatile boolean openEndedChunks;
         /** A 403 taught this URL that only the shared HTTP/2 client is accepted. */
         volatile boolean chunkViaSingleFactory;
-        /** How many 403 request shapes this URL has already tried. */
+        /** Generation of the current 403 request shape; stale refusals compare against it. */
         volatile int forbiddenStep;
+        /** Index into the 403 shape ladder (0..4), independent of cap changes. */
+        volatile int forbiddenShape;
         /** Avoids repeating the same log line on every seek within one file. */
         volatile String lastDecision = "";
     }
@@ -442,51 +446,53 @@ public final class ParallelRangeDataSource implements DataSource {
      * Applies the next request shape a 403 taught us to try, in the order most
      * likely to clear the refusal without giving up parallel delivery.
      *
-     * <p>Right after the switch the server may still count the single request
-     * that was just closed, so the first shapes keep three sockets, then two.
-     * Only then do the range shapes change: 1 MB bounded ranges, open-ended
-     * ranges (unless this URL already proved it needs bounded ones), and the
-     * shared HTTP/2 client. One socket is the last resort before the URL stays
-     * single.
+     * <p>The first shape is the 1 MB bounded range the official client probes
+     * before it streams a refused URL. A URL that already streams 1 MB ranges
+     * retries that shape once first. If the retry is refused too while other
+     * requests are still downloading, the cap drops to the number of requests
+     * the server just accepted. On a one-connection server that is one, and
+     * the refusal clears without spending the player's stall deadline on
+     * shapes that cannot help. A transient 403 clears on the 1 MB retry, so a
+     * server that would have accepted the full connection count keeps it.
      *
-     * <p>A connection cap only changes anything when more requests are
-     * actually running than the new cap allows. At startup the engine runs two
-     * chunks, so the three- and two-socket steps would be no-ops; they are
-     * skipped and the range shapes are reached before the player's stall
-     * deadline, not after it. A cap that cannot reduce the current request
-     * count is left for a later refusal, when more chunks are in flight.
+     * <p>The open-ended range, the shared HTTP/2 client and one connection
+     * follow as the last resorts before the URL stays single.
      *
-     * @param running requests still downloading when this refusal arrived
+     * @param running requests still downloading when this refusal arrived,
+     *     not counting the refused request itself
      * @return a short description of the new shape, or null when exhausted
      */
     @Nullable
     private static String advanceForbiddenShape(UrlState state, Uri uri, int running) {
         boolean boundedRequired = RangeFallbackDataSource.requiresBoundedRanges(uri);
-        while (state.forbiddenStep < 6) {
-            int step = state.forbiddenStep++;
-            if (step == 0) {
-                if (running >= 3 && state.connectionCap > 3) {
-                    state.connectionCap = 3;
-                    return "3 connections";
-                }
-            } else if (step == 1) {
-                if (running >= 2 && state.connectionCap > 2) {
-                    state.connectionCap = 2;
-                    return "2 connections";
-                }
-            } else if (step == 2) {
+        while (state.forbiddenShape < 5) {
+            int shape = state.forbiddenShape++;
+            // Every change bumps the generation the chunks compare against, so
+            // a late refusal from the old shape cannot advance the ladder.
+            state.forbiddenStep++;
+            if (shape == 0) {
                 if (state.chunkRequestBytes == 0) {
                     state.chunkRequestBytes = (int) RangeFallbackDataSource.CHUNK_SIZE;
                     state.openEndedChunks = false;
                     return "1MB ranges";
                 }
-            } else if (step == 3) {
+                // The URL already streams 1 MB ranges (the probe succeeded
+                // earlier). Retry that exact shape once before reducing the
+                // connection count: a transient 403 then costs one retry
+                // instead of the URL's parallel delivery.
+                return "1MB ranges (retry)";
+            } else if (shape == 1) {
+                if (running >= 1 && state.connectionCap > running) {
+                    state.connectionCap = running;
+                    return running == 1 ? "1 connection" : running + " connections";
+                }
+            } else if (shape == 2) {
                 if (!boundedRequired && !state.openEndedChunks) {
                     state.openEndedChunks = true;
                     state.chunkRequestBytes = 0;
                     return "open-ended ranges";
                 }
-            } else if (step == 4) {
+            } else if (shape == 3) {
                 if (!state.chunkViaSingleFactory) {
                     state.chunkViaSingleFactory = true;
                     state.openEndedChunks = false;
@@ -495,8 +501,8 @@ public final class ParallelRangeDataSource implements DataSource {
                     // size here would re-try the large range that already 403d.
                     return "HTTP/2 chunks";
                 }
-            } else if (step == 5) {
-                if (running >= 1 && state.connectionCap > 1) {
+            } else if (shape == 4) {
+                if (state.connectionCap > 1) {
                     state.connectionCap = 1;
                     return "1 connection";
                 }
@@ -1007,6 +1013,14 @@ public final class ParallelRangeDataSource implements DataSource {
         private long nextChunkStart;
         private int nextChunkBytes = Math.min(FIRST_CHUNK_BYTES, CHUNK_CAP_BYTES);
         private long consumed;
+        /**
+         * The head chunk has received bytes, so the URL's first request was
+         * accepted. Until then only that one chunk runs: starting a second
+         * request in the same instant can make the head lose the only socket
+         * a one-connection server allows, and the reader then starves behind a
+         * chunk it cannot use while the head retries.
+         */
+        private boolean primed;
         private long windowBytes;
         private int running;
         private long lastCutAt;
@@ -1113,8 +1127,14 @@ public final class ParallelRangeDataSource implements DataSource {
                                 // The ladder is still trying request shapes,
                                 // but the player has run dry. Keeping playback
                                 // moving matters more than proving parallel:
-                                // one request takes over and the ladder resumes
-                                // on the next open.
+                                // one request takes over. This URL has now
+                                // failed to feed the player for four seconds,
+                                // so it stays single for the rest of the
+                                // session; re-entering the same stall on every
+                                // seek or quality change is worse than losing
+                                // a parallel phase the server refuses. A new
+                                // video has a new URL and starts parallel again.
+                                state.parallelRefused = true;
                                 fallbackReason = "HTTP 403";
                                 lock.notifyAll();
                             }
@@ -1213,6 +1233,15 @@ public final class ParallelRangeDataSource implements DataSource {
         }
 
         private int window(int connections) {
+            if (!primed) {
+                // The first request must own the connection on a server that
+                // allows only one. Starting a second chunk in the same instant
+                // can make the head lose that race; the reader then starves
+                // behind a chunk it cannot use while the head retries. One
+                // request proves the URL first; the ramp starts as soon as the
+                // head receives its first bytes.
+                return 1;
+            }
             int base = consumed >= CONFIRM_PLAYBACK_BYTES
                     ? connections * 2
                     : Math.min(2, connections);
@@ -1379,6 +1408,14 @@ public final class ParallelRangeDataSource implements DataSource {
                     }
                     System.arraycopy(buffer, 0, chunk.data, chunk.filled, read);
                     chunk.filled += read;
+                    if (!primed && chunk == chunks.peekFirst()) {
+                        // The head request was accepted and is delivering.
+                        // Let the rest of the window start now; before this
+                        // point a second request could take the only socket
+                        // the server allows and starve the head.
+                        primed = true;
+                        schedule();
+                    }
                     lock.notifyAll();
                 }
                 readTotal += read;
