@@ -204,8 +204,10 @@ layer transform per frame and no recomposition.
 
 ## 5. Release
 
-- Code commit and annotated tag `v1.2.3`; the release URL is added in the
-  follow-up docs commit.
+- Code commit `c938241`, annotated tag `v1.2.3`.
+- Release: https://github.com/aashish1332/Vega-tv/releases/tag/v1.2.3
 - Asset `VegaTV-1.2.3.apk`, 23,942,321 bytes, SHA-256
   `39C9E940949089103C466E589A37A426FE177632646E1C7F7E5A3B217E40398B`.
+  GitHub reports the same `sha256:39c9e940...e40398b` digest for the uploaded
+  asset.
 - Device test (items 1–9) remains open; the release notes ask for it.
