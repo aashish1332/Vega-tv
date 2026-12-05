@@ -25,9 +25,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +40,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -149,37 +152,44 @@ fun LoadingScreen(modifier: Modifier = Modifier) {
  */
 @Composable
 fun VegaSpinner(modifier: Modifier = Modifier, diameter: Dp = 48.dp) {
-    // The angle is read inside graphicsLayer, i.e. in the draw phase. A
-    // spinning spinner therefore costs one layer transform per frame instead
-    // of a recomposition plus a full Canvas re-record, which matters most on
-    // the boxes where a spinner is on screen during a slow provider call.
-    val transition = rememberInfiniteTransition(label = "spinner")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 960, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "spinnerAngle",
-    )
-    Canvas(modifier.size(diameter).graphicsLayer { rotationZ = angle }) {
-        val stroke = 4.dp.toPx()
-        val inset = stroke / 2f
-        drawCircle(
-            color = Color.White.copy(alpha = 0.15f),
-            radius = (size.minDimension - stroke) / 2f,
-            style = Stroke(width = stroke),
-        )
-        drawArc(
-            color = VegaPrimary,
-            startAngle = 0f,
-            sweepAngle = 90f,
-            useCenter = false,
-            topLeft = Offset(inset, inset),
-            size = Size(size.width - stroke, size.height - stroke),
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-        )
+    // The angle is driven from the frame clock and read inside the Canvas draw
+    // lambda, i.e. in the draw phase. `rememberInfiniteTransition` honours the
+    // system animation scale; on a TV with animations turned off that scale is
+    // zero and the arc sits still, which looks exactly like a hang. A loading
+    // indicator is progress, not decoration: it must turn whenever frames are
+    // drawn, and a draw-phase read costs no recomposition.
+    val angle = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        var lastFrame = 0L
+        while (true) {
+            withFrameNanos { now ->
+                if (lastFrame != 0L) {
+                    val degrees = (now - lastFrame) / 1_000_000f * (360f / 960f)
+                    angle.floatValue = (angle.floatValue + degrees) % 360f
+                }
+                lastFrame = now
+            }
+        }
+    }
+    Canvas(modifier.size(diameter)) {
+        rotate(angle.floatValue) {
+            val stroke = 4.dp.toPx()
+            val inset = stroke / 2f
+            drawCircle(
+                color = Color.White.copy(alpha = 0.15f),
+                radius = (size.minDimension - stroke) / 2f,
+                style = Stroke(width = stroke),
+            )
+            drawArc(
+                color = VegaPrimary,
+                startAngle = 0f,
+                sweepAngle = 90f,
+                useCenter = false,
+                topLeft = Offset(inset, inset),
+                size = Size(size.width - stroke, size.height - stroke),
+                style = Stroke(width = stroke, cap = StrokeCap.Round),
+            )
+        }
     }
 }
 
