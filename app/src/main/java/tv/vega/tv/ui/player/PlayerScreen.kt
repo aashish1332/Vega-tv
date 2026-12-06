@@ -441,12 +441,13 @@ fun PlayerScreen(
     val headerHttp = remember {
         tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(NetClients.http))
     }
-    // Chunk downloads must be genuinely separate sockets. On the shared
+    // Chunk downloads prefer genuinely separate sockets. On the shared
     // HTTP/2 client, "four connections" is four multiplexed streams on one TCP
     // connection, so a server that shapes each connection still starves the
     // film. The HTTP/1.1-only client reuses the same pool, headers, cookies
     // and DoH resolver but negotiates a fresh HTTP/1.1 connection per
-    // concurrent range request.
+    // concurrent range request. The shared client stays as the fallback for a
+    // server that refuses those extra sockets but accepts multiplexed streams.
     val rangeChunkHttp = remember {
         mediaFactory(
             NetClients.http.newBuilder()
@@ -454,16 +455,18 @@ fun PlayerScreen(
                 .build(),
         )
     }
-    // Any progressive video is delivered over ordered 1->8 MB chunks on up to
-    // four HTTP/1.1 sockets. The decision is unconditional: size and the
-    // server's single-connection speed do not matter. It sits *below* the
-    // Matroska wrapper so the cue/header probes above stay single-request;
-    // HLS/DASH requests (playlists, keys, segments) pass untouched because
-    // they never carry both flags the source requires, and a side-loaded
-    // subtitle carries only FLAG_ALLOW_GZIP.
+    // A progressive video starts on one proven request and is handed to
+    // ordered 1->8 MB chunks only after a second range request has also
+    // delivered. Chunks normally use separate HTTP/1.1 sockets; when the
+    // server refuses those, the shared HTTP/2 client is tried because it
+    // multiplexes onto the connection that is already playing. It sits
+    // *below* the Matroska wrapper so the cue/header probes above stay
+    // single-request; HLS/DASH requests (playlists, keys, segments) pass
+    // untouched because they never carry both flags the source requires, and
+    // a side-loaded subtitle carries only FLAG_ALLOW_GZIP.
     val bufferSignals = remember { BufferSignals() }
     val parallelHttp = remember {
-        ParallelRangeDataSource.Factory(headerHttp, rangeChunkHttp)
+        ParallelRangeDataSource.Factory(headerHttp, rangeChunkHttp, bufferSignals)
     }
     // Matroska files whose Cues are reachable only through a chained SeekHead
     // make Media3 report the stream as unseekable, and every seek then restarts

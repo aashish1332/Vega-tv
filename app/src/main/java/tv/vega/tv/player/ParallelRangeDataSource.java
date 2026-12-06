@@ -38,12 +38,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * the file's size and whether the server honours byte ranges, and it keeps
  * feeding the player while the chunk engine proves itself. Once that response
  * proves ranges (a 206, or {@code Accept-Ranges: bytes} validated by the first
- * chunk), the chunk engine downloads a small prefix ahead; the single request is
- * closed only when every byte the player will read next is already buffered, so
- * a refused chunk cannot stop the first picture. The bytes the single request
- * already delivered are skipped, not downloaded twice into the player. A seek
- * on the same URL opens that proven request again before any chunk runs: a
- * seek must never depend on a chunk request the server has not just accepted.
+ * chunk), the chunk engine downloads a prefix ahead; the single request is
+ * closed only when a second range request has also delivered and every byte the
+ * player will read next is already buffered, so a refused chunk cannot stop the
+ * first picture. The bytes the single request already delivered are skipped,
+ * not downloaded twice into the player. A seek on the same URL opens that
+ * proven request again before any chunk runs: a seek must never depend on a
+ * chunk request the server has not just accepted.
  *
  * <p>The single request, the range probe and every fallback use the caller's
  * normal header-aware factory, wrapped in {@link RangeFallbackDataSource} so a
@@ -60,13 +61,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  * A side-loaded subtitle is loaded by {@code SingleSampleMediaSource}, which
  * sets only {@code FLAG_ALLOW_GZIP}, so it stays on one request too. A 429 or
  * 503 lowers the connection count for that host. A server that ignores a range
- * is marked unsuitable and the open falls back to one request. A 403 on a
- * chunk is not taken as proof that the server refuses parallel playback: the
- * same URL is retried with a 1 MB bounded range, then with only the
- * connections that are still working, then with an open-ended range, then with
- * the shared HTTP/2 client, and finally with one socket. Only when every shape
- * is refused, or the player has been starved for two seconds while the ladder
- * retried, does that URL stay on one bounded stream for the rest of the
+ * is marked unsuitable and the open falls back to one request. While the single
+ * request is still feeding the player, a 403 on the probe is the server
+ * declining an extra request: the probe stops at once and the single continues.
+ * After the handoff, a 403 is retried with a 1 MB bounded range, then with only
+ * the connections that are still working, then with an open-ended range, then
+ * with the shared HTTP/2 client, and finally with one socket -- unless the
+ * buffer ahead is too thin, in which case one request takes over immediately.
+ * Only when every shape is refused, or the player has been starved while the
+ * ladder retried, does that URL stay on one bounded stream for the rest of the
  * session; a new video has a new URL and starts parallel again. Query strings
  * are never logged.
  */
@@ -93,10 +96,18 @@ public final class ParallelRangeDataSource implements DataSource {
     private static final long PARALLEL_AFTER_BYTES = 512L * 1024L;
     /**
      * The chunk engine must have buffered this much past the player's current
-     * byte before the single request is closed. A refused chunk then costs
-     * nothing: the proven request never stopped feeding the player.
+     * byte before the single request is closed. The first probe chunk is 1 MB,
+     * so two contiguous megabytes can only exist after a second range request
+     * delivered a full megabyte: one accepted request is not proof that the
+     * server allows parallel delivery.
      */
-    private static final long PARALLEL_PROOF_BYTES = 256L * 1024L;
+    private static final long PARALLEL_PROOF_BYTES = 2L * 1024L * 1024L;
+    /**
+     * After the handoff, a 403 with less than this buffered ahead is not sent
+     * through the request-shape ladder: the player would drain while the
+     * ladder experiments. One request takes over instead.
+     */
+    private static final long LOW_BUFFER_BYTES = 2L * 1024L * 1024L;
     /**
      * How long the chunk engine may prove itself while the single request keeps
      * playing. The player is never starved during this window, so the 403
@@ -242,6 +253,7 @@ public final class ParallelRangeDataSource implements DataSource {
 
     private final DataSource.Factory singleFactory;
     private final DataSource.Factory chunkFactory;
+    @Nullable private final BufferSignals signals;
     private final DataSource single;
     private final List<TransferListener> transferListeners = new ArrayList<>();
 
@@ -257,6 +269,8 @@ public final class ParallelRangeDataSource implements DataSource {
      */
     private boolean parallelProbing;
     private long parallelProbeAt;
+    /** Starvation count when the probe started; a new stall abandons it. */
+    private long probeStarvationBase;
     private long position;
     /** First byte of this open, used to measure the delivered prefix. */
     private long openPosition;
@@ -267,9 +281,12 @@ public final class ParallelRangeDataSource implements DataSource {
     private Map<String, List<String>> responseHeaders = Collections.emptyMap();
 
     private ParallelRangeDataSource(
-            DataSource.Factory singleFactory, DataSource.Factory chunkFactory) {
+            DataSource.Factory singleFactory,
+            DataSource.Factory chunkFactory,
+            @Nullable BufferSignals signals) {
         this.singleFactory = singleFactory;
         this.chunkFactory = chunkFactory;
+        this.signals = signals;
         this.single = singleFactory.createDataSource();
     }
 
@@ -795,6 +812,7 @@ public final class ParallelRangeDataSource implements DataSource {
         parallelPending = false;
         parallelProbing = true;
         parallelProbeAt = System.currentTimeMillis();
+        probeStarvationBase = signals == null ? 0L : signals.starvationCount.get();
         engine = new Engine(spec, position, endPosition, state);
         int used = Math.min(MAX_CONNECTIONS,
                 Math.min(hostLimit(spec.uri).get(), state.connectionCap));
@@ -831,21 +849,29 @@ public final class ParallelRangeDataSource implements DataSource {
             current.close();
             return;
         }
-        if (current.hasFailed()) {
+        boolean starved = signals != null
+                && signals.starvationCount.get() > probeStarvationBase;
+        if (current.hasFailed() || starved) {
             parallelProbing = false;
             parallelPending = false;
             engine = null;
             current.close();
             // The chunk engine could not deliver while the single request was
-            // still feeding. Keep the request that works: playback must not
-            // wait for a server that refuses ranges.
+            // still feeding, or its extra requests starved the player. Keep
+            // the request that works: playback must not wait for a server
+            // that refuses ranges.
             urlState(spec.uri).parallelRefused = true;
-            Log.i(TAG, "Parallel probe failed; staying on one connection");
+            Log.i(TAG, starved
+                    ? "Playback stalled during the parallel probe; staying on one connection"
+                    : "Parallel probe failed; staying on one connection");
             setDiagnostics("single - parallel refused");
             return;
         }
         long coveredThrough = Math.min(endPosition, position + PARALLEL_PROOF_BYTES);
         if (current.skipToIfCovered(position, coveredThrough)) {
+            // From here the engine is the only source, so a stall is its
+            // failure and not a probe side effect.
+            current.stopProving();
             closeSingleQuietly();
             parallelProbing = false;
             UrlState state = urlState(spec.uri);
@@ -1240,6 +1266,10 @@ public final class ParallelRangeDataSource implements DataSource {
         private long drainProgressAt;
         private boolean closed;
         @Nullable private String fallbackReason;
+        /** The single request is still open and this engine is only a probe. */
+        private volatile boolean proving = true;
+        /** Starvation count at the handoff; a later stall ends the parallel phase. */
+        private long starvationBase;
 
         Engine(DataSpec spec, long start, long end, UrlState state) {
             this.spec = spec;
@@ -1261,6 +1291,13 @@ public final class ParallelRangeDataSource implements DataSource {
                     }
                     if (readPosition >= end) {
                         return C.RESULT_END_OF_INPUT;
+                    }
+                    if (fallbackReason == null && !proving && signals != null
+                            && signals.starvationCount.get() > starvationBase) {
+                        // The parallel phase is starving the player. The
+                        // chunks already downloaded are still drained below,
+                        // then one request takes over.
+                        fallbackReason = "playback stalled";
                     }
                     Chunk head = chunks.peekFirst();
                     if (head != null) {
@@ -1362,6 +1399,51 @@ public final class ParallelRangeDataSource implements DataSource {
         }
 
         /**
+         * Marks the handoff: the engine now feeds the player alone. The
+         * starvation baseline is taken first, so a stall that happened during
+         * the probe is never blamed on the handoff.
+         */
+        void stopProving() {
+            starvationBase = signals == null ? 0L : signals.starvationCount.get();
+            proving = false;
+        }
+
+        /**
+         * One second of the selected bitrate, clamped, for the 403 low-water
+         * rule. Without a declared bitrate the fixed floor is used.
+         */
+        private long lowWaterBytes() {
+            long bitrate = signals == null ? 0L : signals.selectedBitrateBitsPerSecond.get();
+            if (bitrate <= 0) {
+                return LOW_BUFFER_BYTES;
+            }
+            return Math.max(LOW_BUFFER_BYTES, Math.min(8L * 1024L * 1024L, bitrate / 8L));
+        }
+
+        /** Contiguous buffered bytes from the read position. Holds the lock. */
+        private long contiguousAhead() {
+            long contiguous = readPosition;
+            for (Chunk chunk : chunks) {
+                if (chunk.start + chunk.data.length <= contiguous) {
+                    continue;
+                }
+                if (chunk.start > contiguous) {
+                    break;
+                }
+                int offset = (int) (contiguous - chunk.start);
+                int available = chunk.filled - offset;
+                if (available <= 0) {
+                    break;
+                }
+                contiguous += available;
+                if (chunk.filled < chunk.data.length) {
+                    break;
+                }
+            }
+            return contiguous - readPosition;
+        }
+
+        /**
          * Skips the duplicate prefix the single request already delivered and
          * returns true only when the engine has buffered every byte through
          * {@code coveredThrough}. The single request is closed only after this
@@ -1409,7 +1491,10 @@ public final class ParallelRangeDataSource implements DataSource {
                     }
                     int skip = (int) Math.min(target - readPosition, available);
                     readPosition += skip;
-                    consumed += skip;
+                    // Not counted as consumed: these bytes were already
+                    // delivered by the single request, not by the engine. The
+                    // window stays narrow until the player has actually read
+                    // from the engine, so the head chunk keeps the workers.
                     if (readPosition >= head.end()) {
                         chunks.pollFirst();
                         windowBytes -= head.data.length;
@@ -1730,11 +1815,51 @@ public final class ParallelRangeDataSource implements DataSource {
                         return;
                     }
                 }
+                if (proving) {
+                    // The single request is feeding the player. A rate-limited
+                    // extra request is not worth another probe window.
+                    fail("server limits connections");
+                    return;
+                }
                 // A refused request is not a failure of the chunk; wait and retry.
                 chunk.notBefore = now + 1000L * Math.min(8, 1 << Math.min(3, chunk.attempts));
                 chunk.attempts = Math.min(chunk.attempts + 1, MAX_CHUNK_ATTEMPTS - 1);
                 return;
             } else if (status == 403) {
+                if (proving) {
+                    // The request that opened the film is still feeding the
+                    // player and the server refused an extra one. That is the
+                    // server declining concurrency, not a range shape. The
+                    // one shape still worth trying is the shared client: on
+                    // an HTTP/2 connection it multiplexes onto the socket the
+                    // film already uses instead of opening a second one, and
+                    // it is the only parallel mode a one-connection server can
+                    // accept.
+                    if (!state.chunkViaSingleFactory && chunk != firstChunk) {
+                        state.chunkViaSingleFactory = true;
+                        state.forbiddenStep++;
+                        chunk.attempts = Math.min(chunk.attempts + 1, MAX_CHUNK_ATTEMPTS - 1);
+                        chunk.notBefore = now;
+                        Log.i(TAG, "Server answered 403 during the probe; "
+                                + "retrying on the shared HTTP/2 client");
+                        return;
+                    }
+                    state.parallelRefused = true;
+                    Log.i(TAG, "Server answered 403 during the probe; "
+                            + "staying on one connection");
+                    fail("HTTP 403");
+                    return;
+                }
+                if (contiguousAhead() < lowWaterBytes()) {
+                    // The ladder would retry for seconds while the player
+                    // drains. With this little buffered ahead, one request is
+                    // the smoother answer.
+                    state.parallelRefused = true;
+                    Log.i(TAG, "Server answered 403 with a thin buffer; "
+                            + "staying on one connection");
+                    fail("HTTP 403");
+                    return;
+                }
                 // A 403 is not proof that the server refuses parallel playback:
                 // it can be the single request that was just closed still
                 // counting against a connection limit, a large range, an
@@ -1815,17 +1940,26 @@ public final class ParallelRangeDataSource implements DataSource {
     public static final class Factory implements DataSource.Factory {
         private final DataSource.Factory singleFactory;
         private final DataSource.Factory chunkFactory;
+        @Nullable private final BufferSignals signals;
 
         public Factory(
                 DataSource.Factory singleFactory,
                 DataSource.Factory chunkFactory) {
+            this(singleFactory, chunkFactory, null);
+        }
+
+        public Factory(
+                DataSource.Factory singleFactory,
+                DataSource.Factory chunkFactory,
+                @Nullable BufferSignals signals) {
             this.singleFactory = singleFactory;
             this.chunkFactory = chunkFactory;
+            this.signals = signals;
         }
 
         @Override
         public DataSource createDataSource() {
-            return new ParallelRangeDataSource(singleFactory, chunkFactory);
+            return new ParallelRangeDataSource(singleFactory, chunkFactory, signals);
         }
     }
 }
