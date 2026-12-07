@@ -108,12 +108,14 @@ public final class ParallelRangeDataSource implements DataSource {
      * ladder experiments. One request takes over instead.
      */
     private static final long LOW_BUFFER_BYTES = 2L * 1024L * 1024L;
-    /**
-     * How long the chunk engine may prove itself while the single request keeps
-     * playing. The player is never starved during this window, so the 403
-     * request-shape ladder has time to find a shape the server accepts.
-     */
-    private static final long PARALLEL_PROBE_MS = 5000L;
+    /** Hard cap on one probe; the progress and refusal rules normally end it sooner. */
+    private static final long PARALLEL_PROBE_MAX_MS = 20000L;
+    /** No new buffered bytes for this long ends the probe. */
+    private static final long PARALLEL_PROBE_STALL_MS = 4000L;
+    /** While the player is starving, the probe must progress faster than this. */
+    private static final long PARALLEL_PROBE_STARVING_STALL_MS = 2000L;
+    /** A chunk fill this far past the last checkpoint counts as probe progress. */
+    private static final long PROBE_PROGRESS_BYTES = 64L * 1024L;
     private static final int READ_BUFFER_BYTES = 64 * 1024;
     private static final int MAX_CHUNK_ATTEMPTS = 3;
     /**
@@ -269,8 +271,11 @@ public final class ParallelRangeDataSource implements DataSource {
      */
     private boolean parallelProbing;
     private long parallelProbeAt;
-    /** Starvation count when the probe started; a new stall abandons it. */
+    /** Starvation count when the probe started; a new stall tightens the deadline. */
     private long probeStarvationBase;
+    /** Last buffered-ahead checkpoint that counted as probe progress. */
+    private long probeProgressAhead;
+    private long probeProgressAt;
     private long position;
     /** First byte of this open, used to measure the delivered prefix. */
     private long openPosition;
@@ -812,6 +817,8 @@ public final class ParallelRangeDataSource implements DataSource {
         parallelPending = false;
         parallelProbing = true;
         parallelProbeAt = System.currentTimeMillis();
+        probeProgressAt = parallelProbeAt;
+        probeProgressAhead = 0L;
         probeStarvationBase = signals == null ? 0L : signals.starvationCount.get();
         engine = new Engine(spec, position, endPosition, state);
         int used = Math.min(MAX_CONNECTIONS,
@@ -849,21 +856,29 @@ public final class ParallelRangeDataSource implements DataSource {
             current.close();
             return;
         }
+        long now = System.currentTimeMillis();
+        long ahead = current.contiguousAhead();
+        if (ahead >= probeProgressAhead + PROBE_PROGRESS_BYTES) {
+            probeProgressAhead = ahead;
+            probeProgressAt = now;
+        }
         boolean starved = signals != null
                 && signals.starvationCount.get() > probeStarvationBase;
-        if (current.hasFailed() || starved) {
+        long stallLimit = starved
+                ? PARALLEL_PROBE_STARVING_STALL_MS
+                : PARALLEL_PROBE_STALL_MS;
+        boolean noProgress = now - probeProgressAt >= stallLimit;
+        boolean tooLong = now - parallelProbeAt >= PARALLEL_PROBE_MAX_MS;
+        if (current.hasFailed()) {
             parallelProbing = false;
             parallelPending = false;
             engine = null;
             current.close();
             // The chunk engine could not deliver while the single request was
-            // still feeding, or its extra requests starved the player. Keep
-            // the request that works: playback must not wait for a server
-            // that refuses ranges.
+            // still feeding. Keep the request that works: playback must not
+            // wait for a server that refuses ranges.
             urlState(spec.uri).parallelRefused = true;
-            Log.i(TAG, starved
-                    ? "Playback stalled during the parallel probe; staying on one connection"
-                    : "Parallel probe failed; staying on one connection");
+            Log.i(TAG, "Parallel probe failed; staying on one connection");
             setDiagnostics("single - parallel refused");
             return;
         }
@@ -887,9 +902,10 @@ public final class ParallelRangeDataSource implements DataSource {
                     "parallel %dx%s", used, modeSuffix(state)));
             return;
         }
-        if (System.currentTimeMillis() - parallelProbeAt >= PARALLEL_PROBE_MS) {
-            // The engine is not getting ahead of the proven request. Keeping
-            // the request that is already playing is the only smooth choice.
+        if (noProgress || tooLong) {
+            // The engine is not getting ahead of the proven request (or it has
+            // run out of time). Keeping the request that is already playing is
+            // the only smooth choice.
             parallelProbing = false;
             parallelPending = false;
             engine = null;
@@ -898,7 +914,9 @@ public final class ParallelRangeDataSource implements DataSource {
             // playing. Keep the URL single for the session: an engine-only
             // seek would otherwise risk the same slow start.
             urlState(spec.uri).parallelRefused = true;
-            Log.i(TAG, "Parallel probe timed out; staying on one connection");
+            Log.i(TAG, noProgress
+                    ? "Parallel probe made no progress; staying on one connection"
+                    : "Parallel probe timed out; staying on one connection");
             setDiagnostics("single - parallel slower than one request");
         }
     }

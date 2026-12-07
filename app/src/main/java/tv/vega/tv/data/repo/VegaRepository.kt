@@ -49,6 +49,12 @@ data class SearchOutcome(
     val failedCount: Int = 0,
     val firstError: String? = null,
     val wafUrl: String? = null,
+    /**
+     * "author:value" of each provider that answered -> its display name. The
+     * posts carry that ref in [VegaPost.origin], so the results screen can
+     * group them by provider and name the source of each group.
+     */
+    val providerNames: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -251,6 +257,13 @@ class VegaRepository(
             )
         }
         val familyOn = runCatching { settings.familyFilter.first() }.getOrDefault(true)
+        // Every target's display name, keyed by the same "author:value" ref the
+        // posts carry in `origin`. Built once: the fan-out order is stable and
+        // a partial snapshot may only contain the providers that already ran.
+        val providerNames = targets.associate { a ->
+            "${a.ext.source.author}:${a.ext.value}" to
+                a.ext.display_name.ifBlank { a.ext.value }
+        }
         val seenTitles = HashSet<String>()
         val posts = ArrayList<VegaPost>()
         var failed = 0
@@ -262,6 +275,7 @@ class VegaRepository(
             failedCount = failed,
             firstError = firstError,
             wafUrl = wafUrl,
+            providerNames = providerNames,
         )
         for (a in targets) {
             val ref = "${a.ext.source.author}:${a.ext.value}"

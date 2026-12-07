@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
@@ -27,11 +28,17 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import androidx.compose.material3.OutlinedTextField
 import tv.vega.tv.data.model.VegaPost
+import tv.vega.tv.data.repo.SearchOutcome
 import tv.vega.tv.ui.common.EmptyState
 import tv.vega.tv.ui.common.LoadingScreen
 import tv.vega.tv.ui.common.UiState
 import tv.vega.tv.ui.common.VegaRow
 import tv.vega.tv.ui.common.WafError
+
+/** The provider's own display name for a post's origin ref, with a safe fallback. */
+private fun providerLabel(result: SearchOutcome, origin: String): String =
+    result.providerNames[origin]
+        ?: origin.substringAfter(':', origin).ifBlank { "Unknown provider" }
 
 /**
  * Web Search twin: query field (initial focus) + per-provider results rows.
@@ -154,7 +161,12 @@ fun SearchScreen(
                         }
                     }
 
-                    else -> Column {
+                    else -> Column(Modifier.fillMaxWidth().weight(1f)) {
+                        Text(
+                            "Results for \"$searchedQuery\" (${result.posts.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        )
                         if (result.failedCount > 0) {
                             Row(
                                 Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
@@ -176,18 +188,29 @@ fun SearchScreen(
                                 }
                             }
                         }
-                        VegaRow(
-                            // Not a LazyColumn: the results are always exactly one row,
-                            // and a lazy list holding a single item traps DOWN — focus
-                            // lands on the only child, the list cannot scroll, and the
-                            // key press is swallowed. A plain row lets UP return to the
-                            // search field and the Search button.
-                            title = "Results for \"$searchedQuery\" (${result.posts.size})",
-                            posts = result.posts,
-                            onOpenPost = onOpenPost,
-                            onSeeAll = null,
-                            showSeeAll = false,
-                        )
+                        // One rail per provider, in the order the providers
+                        // answered. Each post carries its provider ref in
+                        // `origin`, and the rail header is that provider's own
+                        // display name, so a mixed fan-out is readable on a TV
+                        // instead of one anonymous row.
+                        val groups = result.posts.groupBy { it.origin }
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            groups.forEach { (origin, posts) ->
+                                item(key = "provider-$origin") {
+                                    VegaRow(
+                                        title = providerLabel(result, origin) +
+                                            " (${posts.size})",
+                                        posts = posts,
+                                        onOpenPost = onOpenPost,
+                                        onSeeAll = null,
+                                        showSeeAll = false,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
