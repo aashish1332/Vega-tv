@@ -1617,6 +1617,13 @@ public final class ParallelRangeDataSource implements DataSource {
                 // head receives its first bytes.
                 return 1;
             }
+            if (proving) {
+                // The probe needs a 2 MB lead against a single request that
+                // is still playing. Every allowed socket adds its own share on
+                // a host that shapes connections, so using all of them is what
+                // lets a slow host prove itself inside the deadline.
+                return connections;
+            }
             int base = consumed >= CONFIRM_PLAYBACK_BYTES
                     ? connections * 2
                     : Math.min(2, connections);
