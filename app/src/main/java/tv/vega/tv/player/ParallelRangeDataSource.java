@@ -116,6 +116,10 @@ public final class ParallelRangeDataSource implements DataSource {
     private static final long PARALLEL_PROBE_STARVING_STALL_MS = 2000L;
     /** A chunk fill this far past the last checkpoint counts as probe progress. */
     private static final long PROBE_PROGRESS_BYTES = 64L * 1024L;
+    /** How long a refused URL stays single before it may prove itself again. */
+    private static final long REFUSED_COOLDOWN_MS = 60_000L;
+    /** A shorter cooldown once parallel has actually worked for this URL. */
+    private static final long PROVEN_COOLDOWN_MS = 5_000L;
     private static final int READ_BUFFER_BYTES = 64 * 1024;
     private static final int MAX_CHUNK_ATTEMPTS = 3;
     /**
@@ -225,10 +229,14 @@ public final class ParallelRangeDataSource implements DataSource {
         volatile long totalLength = C.LENGTH_UNSET;
         /**
          * Parallel chunks were refused (403) or unusable for this URL. The URL
-         * stays on one stream; a different video has a different URL and is
-         * not affected.
+         * stays on one stream for a cooldown, not for the session: a transient
+         * refusal (sockets the server still counted) must not disable parallel
+         * forever, and a seek must be able to try again.
          */
         volatile boolean parallelRefused;
+        volatile long parallelRefusedAt;
+        /** A handoff has succeeded for this URL at least once. */
+        volatile boolean parallelProven;
         /**
          * Sockets this URL accepted after a 403. Learned per URL, not per host:
          * a refusal on one file must not silently serialise every later video
@@ -251,11 +259,27 @@ public final class ParallelRangeDataSource implements DataSource {
         volatile int forbiddenShape;
         /** Avoids repeating the same log line on every seek within one file. */
         volatile String lastDecision = "";
+
+        /** True while a refusal is recent enough to keep this URL single. */
+        boolean parallelBlocked(long now) {
+            if (!parallelRefused) {
+                return false;
+            }
+            long cooldown = parallelProven ? PROVEN_COOLDOWN_MS : REFUSED_COOLDOWN_MS;
+            return now - parallelRefusedAt < cooldown;
+        }
+
+        void refuseParallel() {
+            parallelRefused = true;
+            parallelRefusedAt = System.currentTimeMillis();
+        }
     }
 
     private final DataSource.Factory singleFactory;
     private final DataSource.Factory chunkFactory;
     @Nullable private final BufferSignals signals;
+    /** Drops idle sockets after a parallel phase, so the server stops counting them. */
+    @Nullable private final Runnable releasedSockets;
     private final DataSource single;
     private final List<TransferListener> transferListeners = new ArrayList<>();
 
@@ -288,11 +312,31 @@ public final class ParallelRangeDataSource implements DataSource {
     private ParallelRangeDataSource(
             DataSource.Factory singleFactory,
             DataSource.Factory chunkFactory,
-            @Nullable BufferSignals signals) {
+            @Nullable BufferSignals signals,
+            @Nullable Runnable releasedSockets) {
         this.singleFactory = singleFactory;
         this.chunkFactory = chunkFactory;
         this.signals = signals;
+        this.releasedSockets = releasedSockets;
         this.single = singleFactory.createDataSource();
+    }
+
+    /**
+     * Drops idle connections after a request path is retired. OkHttp keeps a
+     * closed connection alive for minutes; a server that counts connections
+     * then refuses the next request with 403 even though the app closed
+     * everything it owns.
+     */
+    private void releaseSockets() {
+        Runnable hook = releasedSockets;
+        if (hook == null) {
+            return;
+        }
+        try {
+            hook.run();
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Releasing idle sockets failed", error);
+        }
     }
 
     @Override
@@ -400,7 +444,8 @@ public final class ParallelRangeDataSource implements DataSource {
             // session, or a known size that cannot bound the engine. A URL that
             // needs bounded ranges still runs the chunk engine, in 1 MB pieces.
             boolean canParallel = state.rangeProven && !state.unsuitable
-                    && !state.parallelRefused && limit > 1
+                    && !state.parallelBlocked(System.currentTimeMillis())
+                    && limit > 1
                     && state.connectionCap > 1
                     && endPosition != C.LENGTH_UNSET && endPosition > position;
             if (canParallel) {
@@ -782,9 +827,10 @@ public final class ParallelRangeDataSource implements DataSource {
         if (current != null) {
             current.close();
         }
+        releaseSockets();
         DataSpec spec = dataSpec;
         if (spec != null && isProgressiveMedia(spec)) {
-            urlState(spec.uri).parallelRefused = true;
+            urlState(spec.uri).refuseParallel();
         }
     }
 
@@ -800,13 +846,18 @@ public final class ParallelRangeDataSource implements DataSource {
         if (position - openPosition < PARALLEL_AFTER_BYTES) {
             return;
         }
+        if (signals != null && !signals.playbackReady.get()) {
+            // The first picture does not depend on the next read yet. Probing
+            // now competes with the start of the film for the same sockets.
+            return;
+        }
         DataSpec spec = dataSpec;
         if (spec == null || endPosition == C.LENGTH_UNSET || position >= endPosition) {
             parallelPending = false;
             return;
         }
         UrlState state = urlState(spec.uri);
-        if (state.unsuitable || state.parallelRefused) {
+        if (state.unsuitable || state.parallelBlocked(System.currentTimeMillis())) {
             parallelPending = false;
             return;
         }
@@ -874,11 +925,25 @@ public final class ParallelRangeDataSource implements DataSource {
             parallelPending = false;
             engine = null;
             current.close();
+            releaseSockets();
             // The chunk engine could not deliver while the single request was
             // still feeding. Keep the request that works: playback must not
             // wait for a server that refuses ranges.
-            urlState(spec.uri).parallelRefused = true;
+            urlState(spec.uri).refuseParallel();
             Log.i(TAG, "Parallel probe failed; staying on one connection");
+            setDiagnostics("single - parallel refused");
+            return;
+        }
+        if (current.connectionsNow() < 2) {
+            // One connection is not parallel: the chunk engine would reopen
+            // requests the single request already keeps alive.
+            parallelProbing = false;
+            parallelPending = false;
+            engine = null;
+            current.close();
+            releaseSockets();
+            urlState(spec.uri).refuseParallel();
+            Log.i(TAG, "Parallel probe has one connection; staying on one connection");
             setDiagnostics("single - parallel refused");
             return;
         }
@@ -888,8 +953,12 @@ public final class ParallelRangeDataSource implements DataSource {
             // failure and not a probe side effect.
             current.stopProving();
             closeSingleQuietly();
+            // The single's socket is idle now; drop it so the server does not
+            // count it against the chunk connections that follow.
+            releaseSockets();
             parallelProbing = false;
             UrlState state = urlState(spec.uri);
+            state.parallelProven = true;
             int used = Math.min(MAX_CONNECTIONS,
                     Math.min(hostLimit(spec.uri).get(), state.connectionCap));
             logDecision(state, "parallel-" + used + modeSuffix(state),
@@ -910,10 +979,10 @@ public final class ParallelRangeDataSource implements DataSource {
             parallelPending = false;
             engine = null;
             current.close();
-            // The engine could not get ahead while the single request was
-            // playing. Keep the URL single for the session: an engine-only
-            // seek would otherwise risk the same slow start.
-            urlState(spec.uri).parallelRefused = true;
+            releaseSockets();
+            // Keep the URL single for a cooldown; a later open (a seek) may
+            // try again once the refusal is no longer recent.
+            urlState(spec.uri).refuseParallel();
             Log.i(TAG, noProgress
                     ? "Parallel probe made no progress; staying on one connection"
                     : "Parallel probe timed out; staying on one connection");
@@ -941,17 +1010,19 @@ public final class ParallelRangeDataSource implements DataSource {
         DataSpec spec = dataSpec;
         if (spec != null && isProgressiveMedia(spec)) {
             // This URL has already refused the chunk engine. Keep it on one
-            // request for the rest of the session: repeating the same refusal
-            // on every seek or quality change is worse than losing parallel
-            // delivery. A different video has a different URL and starts
-            // parallel again.
-            urlState(spec.uri).parallelRefused = true;
+            // request for a cooldown: repeating the same refusal on every seek
+            // is worse than losing parallel delivery for a while, but a
+            // transient refusal must not disable it for the session.
+            urlState(spec.uri).refuseParallel();
         }
         Engine failed = engine;
         engine = null;
         if (failed != null) {
             failed.close();
         }
+        // The chunk sockets are closed now but OkHttp would keep them idle in
+        // its pool; the server counts those against the reopened single.
+        releaseSockets();
         reopenSingle();
     }
 
@@ -1054,6 +1125,12 @@ public final class ParallelRangeDataSource implements DataSource {
             } catch (RuntimeException error) {
                 throw new IOException("Could not close the stream", error);
             }
+        }
+        if (current != null) {
+            // A seek or a quality change ended a parallel phase: drop its idle
+            // sockets so the next open is not refused for connections the app
+            // no longer uses.
+            releaseSockets();
         }
     }
 
@@ -1239,6 +1316,7 @@ public final class ParallelRangeDataSource implements DataSource {
         private final Object lock = new Object();
         private final DataSpec spec;
         private final long end;
+        private final long createdAt = System.currentTimeMillis();
         private final UrlState state;
         private final AtomicInteger hostLimit;
         private final ArrayDeque<Chunk> chunks = new ArrayDeque<>();
@@ -1383,14 +1461,12 @@ public final class ParallelRangeDataSource implements DataSource {
                                 // The ladder is still trying request shapes,
                                 // but the player has run dry. Keeping playback
                                 // moving matters more than proving parallel:
-                                // one request takes over. This URL has now
-                                // failed to feed the player for two seconds,
-                                // so it stays single for the rest of the
-                                // session; re-entering the same stall on every
-                                // seek or quality change is worse than losing
-                                // a parallel phase the server refuses. A new
-                                // video has a new URL and starts parallel again.
-                                state.parallelRefused = true;
+                                // one request takes over. The URL stays single
+                                // for a cooldown; re-entering the same stall on
+                                // every seek is worse than losing a parallel
+                                // phase the server refuses, but a transient
+                                // refusal must not disable it for the session.
+                                state.refuseParallel();
                                 fallbackReason = "HTTP 403";
                                 lock.notifyAll();
                             }
@@ -1544,6 +1620,17 @@ public final class ParallelRangeDataSource implements DataSource {
             if (closed || fallbackReason != null) {
                 return;
             }
+            if (proving && System.currentTimeMillis() - createdAt >= PARALLEL_PROBE_MAX_MS) {
+                // The hard cap must also hold while the player is not reading
+                // (paused, or blocked inside the single request): otherwise the
+                // Stats line stays on "proving" and the probe keeps sockets
+                // that nobody is waiting for.
+                state.refuseParallel();
+                fallbackReason = "probe timed out";
+                setDiagnostics("single - parallel slower than one request");
+                lock.notifyAll();
+                return;
+            }
             int connections = connections();
             int window = window(connections);
             while (chunks.size() < window && nextChunkStart < end) {
@@ -1605,6 +1692,13 @@ public final class ParallelRangeDataSource implements DataSource {
                     Math.min(hostLimit.get(), state.connectionCap));
             int byWindow = (int) Math.max(1L, WINDOW_BYTES / CHUNK_CAP_BYTES);
             return Math.max(1, Math.min(limit, byWindow));
+        }
+
+        /** The connection count the engine may use right now. */
+        int connectionsNow() {
+            synchronized (lock) {
+                return connections();
+            }
         }
 
         private int window(int connections) {
@@ -1869,7 +1963,7 @@ public final class ParallelRangeDataSource implements DataSource {
                                 + "retrying on the shared HTTP/2 client");
                         return;
                     }
-                    state.parallelRefused = true;
+                    state.refuseParallel();
                     Log.i(TAG, "Server answered 403 during the probe; "
                             + "staying on one connection");
                     fail("HTTP 403");
@@ -1879,7 +1973,7 @@ public final class ParallelRangeDataSource implements DataSource {
                     // The ladder would retry for seconds while the player
                     // drains. With this little buffered ahead, one request is
                     // the smoother answer.
-                    state.parallelRefused = true;
+                    state.refuseParallel();
                     Log.i(TAG, "Server answered 403 with a thin buffer; "
                             + "staying on one connection");
                     fail("HTTP 403");
@@ -1914,13 +2008,13 @@ public final class ParallelRangeDataSource implements DataSource {
                             forbiddenRetryDone = true;
                             Log.i(TAG, "Server answered 403; retrying the last shape once");
                         } else {
-                            state.parallelRefused = true;
+                            state.refuseParallel();
                             Log.i(TAG, "Server answered 403; every request shape was refused");
                             fail("HTTP 403");
                             return;
                         }
                     } else if (forbiddenBursts > MAX_FORBIDDEN_BURSTS) {
-                        state.parallelRefused = true;
+                        state.refuseParallel();
                         Log.i(TAG, "Server answered 403; too many request shapes");
                         fail("HTTP 403");
                         return;
@@ -1966,25 +2060,36 @@ public final class ParallelRangeDataSource implements DataSource {
         private final DataSource.Factory singleFactory;
         private final DataSource.Factory chunkFactory;
         @Nullable private final BufferSignals signals;
+        @Nullable private final Runnable releasedSockets;
 
         public Factory(
                 DataSource.Factory singleFactory,
                 DataSource.Factory chunkFactory) {
-            this(singleFactory, chunkFactory, null);
+            this(singleFactory, chunkFactory, null, null);
         }
 
         public Factory(
                 DataSource.Factory singleFactory,
                 DataSource.Factory chunkFactory,
                 @Nullable BufferSignals signals) {
+            this(singleFactory, chunkFactory, signals, null);
+        }
+
+        public Factory(
+                DataSource.Factory singleFactory,
+                DataSource.Factory chunkFactory,
+                @Nullable BufferSignals signals,
+                @Nullable Runnable releasedSockets) {
             this.singleFactory = singleFactory;
             this.chunkFactory = chunkFactory;
             this.signals = signals;
+            this.releasedSockets = releasedSockets;
         }
 
         @Override
         public DataSource createDataSource() {
-            return new ParallelRangeDataSource(singleFactory, chunkFactory, signals);
+            return new ParallelRangeDataSource(
+                    singleFactory, chunkFactory, signals, releasedSockets);
         }
     }
 }

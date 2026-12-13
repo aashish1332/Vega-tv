@@ -448,12 +448,22 @@ fun PlayerScreen(
     // and DoH resolver but negotiates a fresh HTTP/1.1 connection per
     // concurrent range request. The shared client stays as the fallback for a
     // server that refuses those extra sockets but accepts multiplexed streams.
-    val rangeChunkHttp = remember {
-        mediaFactory(
-            NetClients.http.newBuilder()
-                .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-                .build(),
-        )
+    val chunkClient = remember {
+        NetClients.http.newBuilder()
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .build()
+    }
+    val rangeChunkHttp = remember { mediaFactory(chunkClient) }
+    // A closed range request is not a closed socket: OkHttp keeps the
+    // connection idle for minutes, and a server that counts connections keeps
+    // refusing the next request (403) until those sockets are really gone.
+    // Dropping the idle connections when a parallel phase ends is what stops
+    // the refusal from outliving the experiment.
+    val releaseSockets = remember {
+        Runnable {
+            chunkClient.connectionPool.evictAll()
+            NetClients.http.connectionPool.evictAll()
+        }
     }
     // A progressive video starts on one proven request and is handed to
     // ordered 1->8 MB chunks only after a second range request has also
@@ -466,7 +476,12 @@ fun PlayerScreen(
     // a side-loaded subtitle carries only FLAG_ALLOW_GZIP.
     val bufferSignals = remember { BufferSignals() }
     val parallelHttp = remember {
-        ParallelRangeDataSource.Factory(headerHttp, rangeChunkHttp, bufferSignals)
+        ParallelRangeDataSource.Factory(
+            headerHttp,
+            rangeChunkHttp,
+            bufferSignals,
+            releaseSockets,
+        )
     }
     // Matroska files whose Cues are reachable only through a chained SeekHead
     // make Media3 report the stream as unseekable, and every seek then restarts
@@ -615,6 +630,10 @@ fun PlayerScreen(
                 // Set it directly from the callback rather than polling.
                 if (playbackState == androidx.media3.common.Player.STATE_READY) {
                     autoFailoverAllowed = false
+                    // The first picture is up; from now on the parallel probe
+                    // may run without delaying the start, including during a
+                    // later rebuffer where parallel is most useful.
+                    bufferSignals.playbackReady.set(true)
                 }
             }
 

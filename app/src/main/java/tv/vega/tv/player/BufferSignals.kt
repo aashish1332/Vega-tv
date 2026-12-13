@@ -1,5 +1,6 @@
 package tv.vega.tv.player
 
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -27,6 +28,14 @@ class BufferSignals {
      */
     @JvmField
     val starvationCount = AtomicLong(0L)
+
+    /**
+     * The player has reached READY at least once. The parallel probe waits for
+     * this so it cannot compete with the start of the film; after that it may
+     * run during a rebuffer too, where parallel delivery is most useful.
+     */
+    @JvmField
+    val playbackReady = AtomicBoolean(false)
 
     companion object {
         /** A stall below this much buffered media means the network ran dry. */
