@@ -438,8 +438,11 @@ fun PlayerScreen(
     // the official client does. Once that probe succeeds, the URL is streamed
     // in bounded chunks for the rest of the session, so a seek, a quality
     // switch or a later open on the same URL cannot turn into a 403.
+    // Captured once: if the DoH setting replaces NetClients.http later, the
+    // requests and the pool eviction must still refer to the same client.
+    val sharedHttp = remember { NetClients.http }
     val headerHttp = remember {
-        tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(NetClients.http))
+        tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(sharedHttp))
     }
     // Chunk downloads prefer genuinely separate sockets. On the shared
     // HTTP/2 client, "four connections" is four multiplexed streams on one TCP
@@ -449,7 +452,7 @@ fun PlayerScreen(
     // concurrent range request. The shared client stays as the fallback for a
     // server that refuses those extra sockets but accepts multiplexed streams.
     val chunkClient = remember {
-        NetClients.http.newBuilder()
+        sharedHttp.newBuilder()
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .build()
     }
@@ -462,7 +465,7 @@ fun PlayerScreen(
     val releaseSockets = remember {
         Runnable {
             chunkClient.connectionPool.evictAll()
-            NetClients.http.connectionPool.evictAll()
+            sharedHttp.connectionPool.evictAll()
         }
     }
     // A progressive video starts on one proven request and is handed to
@@ -618,6 +621,16 @@ fun PlayerScreen(
                 // viewer can act on. The raw code and cause stay in logcat.
                 Log.w("VegaPlayer", "Playback error ${error.errorCodeName}", error)
                 showError.value(playbackErrorMessage(error))
+            }
+
+            override fun onMediaItemTransition(
+                mediaItem: androidx.media3.common.MediaItem?,
+                reason: Int,
+            ) {
+                // A new film or server starts its own first buffer: the probe
+                // must not compete with its startup just because the previous
+                // item was ready.
+                bufferSignals.playbackReady.set(false)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {

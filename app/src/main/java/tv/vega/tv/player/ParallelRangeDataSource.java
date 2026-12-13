@@ -235,6 +235,12 @@ public final class ParallelRangeDataSource implements DataSource {
          */
         volatile boolean parallelRefused;
         volatile long parallelRefusedAt;
+        /**
+         * Absolute end of a hard refusal (every request shape exhausted). Kept
+         * separate from the soft cooldown so a later soft refusal on the same
+         * failure path cannot shorten it.
+         */
+        volatile long parallelHardUntil;
         /** A handoff has succeeded for this URL at least once. */
         volatile boolean parallelProven;
         /**
@@ -262,6 +268,9 @@ public final class ParallelRangeDataSource implements DataSource {
 
         /** True while a refusal is recent enough to keep this URL single. */
         boolean parallelBlocked(long now) {
+            if (parallelHardUntil > now) {
+                return true;
+            }
             if (!parallelRefused) {
                 return false;
             }
@@ -270,8 +279,24 @@ public final class ParallelRangeDataSource implements DataSource {
         }
 
         void refuseParallel() {
+            refuseParallel(false);
+        }
+
+        /**
+         * @param hard the request shapes were exhausted, so the refusal is not
+         *     transient and the long cooldown applies even to a URL that has
+         *     worked before
+         */
+        void refuseParallel(boolean hard) {
+            long now = System.currentTimeMillis();
+            parallelRefusedAt = now;
+            if (hard) {
+                // An absolute deadline, not a flag: a soft refusal that follows
+                // the same failure must not shorten it.
+                parallelHardUntil = now + REFUSED_COOLDOWN_MS;
+            }
+            // Last: the volatile write publishes the timestamp and deadline.
             parallelRefused = true;
-            parallelRefusedAt = System.currentTimeMillis();
         }
     }
 
@@ -905,6 +930,9 @@ public final class ParallelRangeDataSource implements DataSource {
             parallelPending = false;
             engine = null;
             current.close();
+            // The engine is gone; dropping its idle sockets here is the last
+            // chance, because close() no longer sees an engine.
+            releaseSockets();
             return;
         }
         long now = System.currentTimeMillis();
@@ -1118,19 +1146,21 @@ public final class ParallelRangeDataSource implements DataSource {
         }
         dataSpec = null;
         responseHeaders = Collections.emptyMap();
-        if (singleOpen) {
-            singleOpen = false;
-            try {
+        try {
+            if (singleOpen) {
+                singleOpen = false;
                 single.close();
-            } catch (RuntimeException error) {
-                throw new IOException("Could not close the stream", error);
             }
-        }
-        if (current != null) {
-            // A seek or a quality change ended a parallel phase: drop its idle
-            // sockets so the next open is not refused for connections the app
-            // no longer uses.
-            releaseSockets();
+        } catch (RuntimeException error) {
+            throw new IOException("Could not close the stream", error);
+        } finally {
+            if (current != null) {
+                // A seek or a quality change ended a parallel phase: drop its
+                // idle sockets even if closing the single request failed, so
+                // the next open is not refused for connections the app no
+                // longer uses.
+                releaseSockets();
+            }
         }
     }
 
@@ -1596,7 +1626,10 @@ public final class ParallelRangeDataSource implements DataSource {
                 }
                 schedule();
                 lock.notifyAll();
-                return true;
+                // schedule() may have hit the probe's hard cap just now. The
+                // handoff must not close the single request for an engine that
+                // has already given up.
+                return fallbackReason == null;
             }
         }
 
@@ -1963,7 +1996,7 @@ public final class ParallelRangeDataSource implements DataSource {
                                 + "retrying on the shared HTTP/2 client");
                         return;
                     }
-                    state.refuseParallel();
+                    state.refuseParallel(true);
                     Log.i(TAG, "Server answered 403 during the probe; "
                             + "staying on one connection");
                     fail("HTTP 403");
@@ -2008,13 +2041,13 @@ public final class ParallelRangeDataSource implements DataSource {
                             forbiddenRetryDone = true;
                             Log.i(TAG, "Server answered 403; retrying the last shape once");
                         } else {
-                            state.refuseParallel();
+                            state.refuseParallel(true);
                             Log.i(TAG, "Server answered 403; every request shape was refused");
                             fail("HTTP 403");
                             return;
                         }
                     } else if (forbiddenBursts > MAX_FORBIDDEN_BURSTS) {
-                        state.refuseParallel();
+                        state.refuseParallel(true);
                         Log.i(TAG, "Server answered 403; too many request shapes");
                         fail("HTTP 403");
                         return;
