@@ -88,17 +88,31 @@ Checked and deliberately left alone:
   equivalent target.
 - Coil already has no global crossfade and a bounded cache.
 
+### Regression found after republishing
+
+The first per-video build declared `NetClients.http` before `adaptiveDns`, and
+Kotlin initializes properties in declaration order: `build()` wrote to a null
+resolver and the object died with an NPE at class initialization. The provider
+bridge reported it as `Native fetch bridge failed: Java exception was raised
+during method invocation` on the feed. The resolver is now declared first, and
+`NetClientsTest` initializes the object and asserts the shared client uses the
+adaptive resolver.
+
+A whole-app scan for the same class of bug (an object property initializer
+referencing a later property) was run over every Kotlin source. Its only hits
+were false positives in `ProviderUrls` (a function parameter and a data-class
+constructor property both named `host`), so no other instance was found.
+
 ## 3. Verification
 
 - `:app:compileDebugKotlin`, `:app:compileDebugJavaWithJavac` and
   `:app:assembleDebug` BUILD SUCCESSFUL.
-- New JVM unit tests for `AdaptiveDns`
-  (`:app:testDebugUnitTest --tests ...AdaptiveDnsTest`): **4 tests,
-  0 failures**.
+- JVM unit tests: `AdaptiveDnsTest` **4 tests, 0 failures**;
+  `NetClientsTest` **1 test, 0 failures**.
 - APK (republished under the same version at the user's request):
-  versionCode **23**, versionName **1.2.11**, **24,054,419 bytes**,
+  versionCode **23**, versionName **1.2.11**, **24,054,418 bytes**,
   SHA-256
-  `E0E207F22F22ACC468A8ECB9030405A172A13138D66AE3C621149BDA852B4D80`.
+  `536AA2457F2A2DCFBAC89F0A60E4D57A6B2E56FE3DC85B3B03A9DFB78FD53FD2`.
 - Signature v1 **true**, v2 **true**; same debug certificate.
 - Provider policy harness: `PASS live=70 enabled=42 release=73 releaseKept=70
   releaseBlocked=3`.
@@ -106,13 +120,15 @@ Checked and deliberately left alone:
 
 ## 4. Self-rating
 
-- DNS: 9.7/10 - measured first, then a per-video tuner that measures the real
+- DNS: 9.6/10 - measured first, then a per-video tuner that measures the real
   video URL on the viewer's own network, with the core class covered by unit
-  tests; the VPN part is a platform limit, stated as one.
+  tests; the VPN part is a platform limit, stated as one. Marked down because
+  the first build of this feature shipped a class-initialization regression.
 - UI fix: 9.5/10 - one concrete, bytecode-verified cause fixed safely.
 - Overall: **9.4/10**. The remaining gap is on-device confirmation, which this
   environment cannot provide; I will not claim 9.9 for runtime behaviour I
-  could not observe.
+  could not observe. The earlier score was too high for a build that had not
+  been regression-tested.
 
 ## 5. Device checklist
 
@@ -130,6 +146,6 @@ Checked and deliberately left alone:
   the APK, so the release asset was replaced in place under the same tag and
   version three times (focus lift, app-wide race, per-video tuner).
 - Release: https://github.com/aashish1332/Vega-tv/releases/tag/v1.2.11
-- Asset `VegaTV-1.2.11.apk` (republished), **24,054,419 bytes**, SHA-256
-  `E0E207F22F22ACC468A8ECB9030405A172A13138D66AE3C621149BDA852B4D80`.
+- Asset `VegaTV-1.2.11.apk` (republished), **24,054,418 bytes**, SHA-256
+  `536AA2457F2A2DCFBAC89F0A60E4D57A6B2E56FE3DC85B3B03A9DFB78FD53FD2`.
 - Install over the previous 1.2.11 build: same signing key, versionCode 23.

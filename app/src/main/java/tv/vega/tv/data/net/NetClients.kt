@@ -18,11 +18,17 @@ import java.util.concurrent.TimeUnit
  * and the chunk sockets alike, without rebuilding any client.
  */
 object NetClients {
+    /**
+     * Per-host resolver, pinned only after a real measurement.
+     *
+     * Declared before [http] on purpose: [build] writes its fallback, and
+     * Kotlin initializes properties in declaration order. With the old order
+     * the object died with an NPE at class init.
+     */
+    val adaptiveDns = AdaptiveDns()
+
     @Volatile
     var http: OkHttpClient = build(null)
-
-    /** Per-host resolver, pinned only after a real measurement. */
-    val adaptiveDns = AdaptiveDns()
 
     fun build(doh: Pair<String, String>?): OkHttpClient {
         val b = OkHttpClient.Builder()
