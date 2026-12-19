@@ -73,6 +73,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * session; a new video has a new URL and starts parallel again. Query strings
  * are never logged.
  */
+@androidx.media3.common.util.UnstableApi
 public final class ParallelRangeDataSource implements DataSource {
     private static final String TAG = "VegaParallelStream";
 
@@ -116,6 +117,13 @@ public final class ParallelRangeDataSource implements DataSource {
     private static final long PARALLEL_PROBE_STARVING_STALL_MS = 2000L;
     /** A chunk fill this far past the last checkpoint counts as probe progress. */
     private static final long PROBE_PROGRESS_BYTES = 64L * 1024L;
+    /**
+     * The probe waits this long for the per-video resolver measurement before
+     * starting anyway. The single request keeps playing while it waits, so the
+     * only cost of waiting is a later handoff - and the first chunk
+     * connections get the measured resolver.
+     */
+    private static final long DNS_SETTLE_WAIT_MS = 10_000L;
     /** How long a refused URL stays single before it may prove itself again. */
     private static final long REFUSED_COOLDOWN_MS = 60_000L;
     /** A shorter cooldown once parallel has actually worked for this URL. */
@@ -179,9 +187,13 @@ public final class ParallelRangeDataSource implements DataSource {
             Math.min((long) MAX_CHUNK_BYTES, WINDOW_BYTES / MAX_CONNECTIONS));
 
     /** Per URL: range support proven, and how parallel requests behaved. */
-    private static final Map<String, UrlState> URL_STATES = new ConcurrentHashMap<>();
+    // ConcurrentHashMap, not Map: Map.putIfAbsent is API 24, while the
+    // ConcurrentMap method this actually needs exists on every supported API.
+    private static final ConcurrentHashMap<String, UrlState> URL_STATES =
+            new ConcurrentHashMap<>();
     /** Per host: connections allowed; lowered by each 429 or 503. */
-    private static final Map<String, AtomicInteger> HOST_LIMITS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, AtomicInteger> HOST_LIMITS =
+            new ConcurrentHashMap<>();
 
     private static final ExecutorService WORKERS = Executors.newCachedThreadPool(runnable -> {
         Thread thread = new Thread(runnable, "VegaParallelStream");
@@ -325,6 +337,8 @@ public final class ParallelRangeDataSource implements DataSource {
     /** Last buffered-ahead checkpoint that counted as probe progress. */
     private long probeProgressAhead;
     private long probeProgressAt;
+    /** When the probe first waited for the resolver measurement; 0 before. */
+    private long probeDnsAt;
     private long position;
     /** First byte of this open, used to measure the delivered prefix. */
     private long openPosition;
@@ -387,6 +401,7 @@ public final class ParallelRangeDataSource implements DataSource {
         parallelPending = false;
         parallelProbing = false;
         parallelProbeAt = 0L;
+        probeDnsAt = 0L;
         endPosition = C.LENGTH_UNSET;
         totalLength = C.LENGTH_UNSET;
         responseHeaders = Collections.emptyMap();
@@ -875,6 +890,18 @@ public final class ParallelRangeDataSource implements DataSource {
             // The first picture does not depend on the next read yet. Probing
             // now competes with the start of the film for the same sockets.
             return;
+        }
+        if (signals != null && !signals.dnsSettled.get()) {
+            // Give the per-video resolver measurement a bounded head start so
+            // the first chunk connections use the measured answer. The single
+            // request keeps playing; only the handoff waits.
+            long now = System.currentTimeMillis();
+            if (probeDnsAt == 0L) {
+                probeDnsAt = now;
+            }
+            if (now - probeDnsAt < DNS_SETTLE_WAIT_MS) {
+                return;
+            }
         }
         DataSpec spec = dataSpec;
         if (spec == null || endPosition == C.LENGTH_UNSET || position >= endPosition) {

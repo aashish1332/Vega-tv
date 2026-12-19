@@ -45,11 +45,15 @@ class ProviderRateLimiter(
         val queued = AtomicInteger(0)
     }
 
-    private fun bucketFor(host: String): Bucket = buckets.computeIfAbsent(host) {
-        Bucket().also { b ->
+    // get/putIfAbsent, not computeIfAbsent: that ConcurrentHashMap method is
+    // API 24 and minSdk here is 21.
+    private fun bucketFor(host: String): Bucket {
+        buckets[host]?.let { return it }
+        val created = Bucket().also { b ->
             b.tokens = burst.toDouble()
             b.lastRefillMs = System.currentTimeMillis()
         }
+        return buckets.putIfAbsent(host, created) ?: created
     }
 
     /**

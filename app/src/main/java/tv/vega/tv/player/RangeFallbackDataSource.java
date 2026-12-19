@@ -36,6 +36,7 @@ import java.util.regex.Pattern;
  * on the same host. If the probe also fails, the original 403 is rethrown
  * unchanged; the player then offers the honest "choose another server" card.
  */
+@androidx.media3.common.util.UnstableApi
 public final class RangeFallbackDataSource implements DataSource {
     static final long CHUNK_SIZE = 1024L * 1024L;
     private static final Pattern RANGE = Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+)");

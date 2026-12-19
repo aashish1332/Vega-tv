@@ -37,6 +37,14 @@ class BufferSignals {
     @JvmField
     val playbackReady = AtomicBoolean(false)
 
+    /**
+     * The per-video resolver measurement has finished (or was not needed).
+     * The parallel probe waits for this, bounded, so its first chunk
+     * connections use the measured resolver instead of the previous one.
+     */
+    @JvmField
+    val dnsSettled = AtomicBoolean(false)
+
     companion object {
         /** A stall below this much buffered media means the network ran dry. */
         const val STARVATION_BUFFER_US = 2_000_000L

@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package tv.vega.tv.ui.player
 
 import android.app.ActivityManager
@@ -636,6 +638,7 @@ fun PlayerScreen(
                 // must not compete with its startup just because the previous
                 // item was ready.
                 bufferSignals.playbackReady.set(false)
+                bufferSignals.dnsSettled.set(false)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -653,25 +656,25 @@ fun PlayerScreen(
                     // later rebuffer where parallel is most useful.
                     bufferSignals.playbackReady.set(true)
                     // Score this video's host through each DNS candidate in the
-                    // background. The first frame is already playing, and the
-                    // tuner only pins a resolver that measured clearly faster.
+                    // background. The parallel probe waits (bounded) for the
+                    // result, so its first chunk connections use the measured
+                    // resolver; the first frame is already playing meanwhile.
                     val currentLink = player.currentMediaItem
                         ?.localConfiguration?.uri?.toString().orEmpty()
-                    if (currentLink.isNotBlank() &&
-                        !currentLink.contains(".m3u8", ignoreCase = true)
+                    if (currentLink.isBlank() ||
+                        currentLink.contains(".m3u8", ignoreCase = true)
                     ) {
+                        bufferSignals.dnsSettled.set(true)
+                    } else {
                         scope.launch(Dispatchers.IO) {
-                            // 25 s is the parallel probe's 20 s hard cap plus a
-                            // margin: the tuner must never compete with the
-                            // proof or provoke refusals while it runs. The
-                            // pin still lands before most chunk connections
-                            // are opened, because the engine creates them as
-                            // the window advances.
-                            delay(25_000L)
-                            runCatching {
-                                dnsTuner.tune(currentLink) { client ->
-                                    mediaFactory(client).createDataSource()
+                            try {
+                                runCatching {
+                                    dnsTuner.tune(currentLink) { client ->
+                                        mediaFactory(client).createDataSource()
+                                    }
                                 }
+                            } finally {
+                                bufferSignals.dnsSettled.set(true)
                             }
                         }
                     }
@@ -3331,7 +3334,8 @@ private fun applyFrameRateCap(view: PlayerView, cap: String) {
     if (!surface.isValid) return
     val fps = cap.toFloatOrNull()
     if (fps == null) {
-        surface.clearFrameRate()
+        // clearFrameRate is API 34; below it there is no hint to clear.
+        if (android.os.Build.VERSION.SDK_INT >= 34) surface.clearFrameRate()
     } else {
         surface.setFrameRate(fps, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
     }
@@ -3392,10 +3396,13 @@ private val SUB_TIME = Regex(
 
 private fun shiftSubtitleTimes(text: String, deltaMs: Long): String =
     SUB_TIME.replace(text) { m ->
-        val hh = m.groups["hh"]?.value?.toLongOrNull() ?: 0L
-        val mm = m.groups["mm"]!!.value.toLong()
-        val ss = m.groups["ss"]!!.value.toLong()
-        val fracRaw = m.groups["frac"]!!.value
+        // Indexed groups, not m.groups["name"]: MatchGroupCollection#get(String)
+        // is API 26. The pattern keeps its names for readability.
+        val values = m.groupValues
+        val hh = values[1].toLongOrNull() ?: 0L
+        val mm = values[2].toLong()
+        val ss = values[3].toLong()
+        val fracRaw = values[4]
         val fracMs = when (fracRaw.length) {
             1 -> fracRaw.toLong() * 100
             2 -> fracRaw.toLong() * 10
@@ -3411,7 +3418,7 @@ private fun shiftSubtitleTimes(text: String, deltaMs: Long): String =
         }.toString().padStart(fracRaw.length, '0')
         val mOut = "%02d".format((total / 60_000) % 60)
         val sOut = "%02d".format((total / 1000) % 60)
-        if (m.groups["hh"] != null) {
+        if (values[1].isNotEmpty()) {
             "${total / 3_600_000}:$mOut:$sOut$sep$fracOut"
         } else {
             "${total / 60_000}:$sOut$sep$fracOut"

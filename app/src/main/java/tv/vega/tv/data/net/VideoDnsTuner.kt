@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package tv.vega.tv.data.net
 
 import android.net.Uri
@@ -31,7 +33,9 @@ class VideoDnsTuner(
 ) {
     /** Host -> winning label, or "kept"; a host is raced at most once. */
     private val raced = ConcurrentHashMap<String, String>()
-    private val running = ConcurrentHashMap.newKeySet<String>()
+    // newKeySet is API 24; minSdk is 21.
+    private val running: MutableSet<String> =
+        java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val bootstrap: OkHttpClient by lazy { OkHttpClient.Builder().build() }
 
     private fun doh(url: String): Dns? = runCatching {

@@ -134,6 +134,10 @@ class MainActivity : ComponentActivity() {
         WafCoordinator.pending.value != null ||
             nav?.currentDestination?.route?.startsWith("waf") == true
 
+    // Overriding Activity.dispatchKeyEvent is the documented way to see a key
+    // before the focused view; androidx's lint calls it restricted because it
+    // lives outside its library group, not because it is unsafe at runtime.
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // BACK belongs to the browser while it is up, and it must be decided
         // here: `super.dispatchKeyEvent` can hand BACK to the WebView or to the

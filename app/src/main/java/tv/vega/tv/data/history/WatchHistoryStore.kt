@@ -113,7 +113,11 @@ class WatchHistoryStore(private val context: Context) {
             val streams = LinkedHashMap<String, VegaStream>()
             entry.streams.forEach { streams[it.identityKey()] = it }
             same.forEach { old ->
-                old.streams.forEach { streams.putIfAbsent(it.identityKey(), it) }
+                old.streams.forEach {
+                    // containsKey, not putIfAbsent: HashMap.putIfAbsent is API 24.
+                    val key = it.identityKey()
+                    if (!streams.containsKey(key)) streams[key] = it
+                }
             }
             val qualityLinks = entry.qualityLinks.ifEmpty {
                 same.firstOrNull { it.qualityLinks.isNotEmpty() }?.qualityLinks.orEmpty()
@@ -163,7 +167,11 @@ class WatchHistoryStore(private val context: Context) {
             val base = rows.first()
             val streams = LinkedHashMap<String, VegaStream>()
             rows.forEach { row ->
-                row.streams.forEach { streams.putIfAbsent(it.identityKey(), it) }
+                row.streams.forEach {
+                    // containsKey, not putIfAbsent: HashMap.putIfAbsent is API 24.
+                    val key = it.identityKey()
+                    if (!streams.containsKey(key)) streams[key] = it
+                }
             }
             val qualityLinks = rows.firstOrNull { it.qualityLinks.isNotEmpty() }
                 ?.qualityLinks.orEmpty()

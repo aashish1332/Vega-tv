@@ -239,8 +239,14 @@ class ProviderJs(appContext: Context) {
                         // failed" reported a failure that never happened.
                         if (request?.isForMainFrame != true) return
                         if (!cont.isCompleted) {
+                            // WebResourceError.getDescription is API 23.
+                            val detail = if (android.os.Build.VERSION.SDK_INT >= 23) {
+                                error?.description
+                            } else {
+                                null
+                            }
                             cont.resumeWithException(
-                                IllegalStateException("Runtime page failed: ${error?.description}"),
+                                IllegalStateException("Runtime page failed: $detail"),
                             )
                         }
                     }
