@@ -8,10 +8,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,12 +51,15 @@ fun VegaCard(
     badge: String? = null,
     aspectRatio: Float = 2f / 3f,
 ) {
-    // Drives the title marquee: only the card the remote is sitting on scrolls
-    // its name, and it scrolls only while the name is wider than the card.
-    var focused by remember { mutableStateOf(false) }
+    // A State object, not a local `var`: the lift reads it in the draw phase
+    // and only the caption composable reads it during composition, so a D-pad
+    // move does not recompose the poster and its overlays.
+    val focused = remember { mutableStateOf(false) }
     Card(
         onClick = onClick,
-        modifier = modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
+        modifier = modifier.fillMaxWidth()
+            .focusLift(focused, focusedScale = 1.05f)
+            .onFocusChanged { focused.value = it.isFocused },
         border = CardDefaults.border(
             border = Border(
                 border = androidx.compose.foundation.BorderStroke(1.dp, VegaOutlineVariant),
@@ -67,8 +68,9 @@ fun VegaCard(
                 border = androidx.compose.foundation.BorderStroke(2.dp, VegaPrimary),
             ),
         ),
-        // A smaller focus jump avoids adjacent cards colliding on 720p TVs.
-        scale = CardDefaults.scale(focusedScale = 1.05f),
+        // The lift is ours (focusLift, draw phase); pin the library's own so
+        // it cannot be applied twice or recompose the card per frame.
+        scale = CardDefaults.scale(focusedScale = 1f, pressedScale = 1f),
     ) {
         val ctx = LocalContext.current
         // Wide cards decode wide: a 300x450 portrait decode for a 16:9 tile
@@ -144,9 +146,9 @@ fun VegaCard(
                 )
             }
         }
-        MarqueeText(
+        FocusedMarqueeText(
             text = title,
-            active = focused,
+            focused = focused,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurface,

@@ -16,10 +16,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,11 +76,13 @@ fun EpisodeCard(
     } else {
         episodeLabel(episode)
     }
-    var focused by remember { mutableStateOf(false) }
+    val focused = remember { mutableStateOf(false) }
     Column(modifier.width(EPISODE_CARD_WIDTH_DP.dp)) {
         Card(
             onClick = onClick,
-            modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
+            modifier = Modifier.fillMaxWidth()
+                .focusLift(focused, focusedScale = 1.06f)
+                .onFocusChanged { focused.value = it.isFocused },
             shape = CardDefaults.shape(shape = RoundedCornerShape(10.dp)),
             border = CardDefaults.border(
                 border = Border(
@@ -90,7 +92,8 @@ fun EpisodeCard(
                     border = androidx.compose.foundation.BorderStroke(2.dp, VegaPrimary),
                 ),
             ),
-            scale = CardDefaults.scale(focusedScale = 1.06f),
+            // The lift is ours (focusLift, draw phase); pin the library's own.
+            scale = CardDefaults.scale(focusedScale = 1f, pressedScale = 1f),
         ) {
             val ctx = LocalContext.current
             Box(
@@ -182,9 +185,9 @@ fun EpisodeCard(
                 }
             }
         }
-        MarqueeText(
+        FocusedMarqueeText(
             text = label,
-            active = focused,
+            focused = focused,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -213,12 +216,14 @@ fun ResumeCard(
     progress: Float = 0f,
     onLongClick: (() -> Unit)? = null,
 ) {
-    var focused by remember { mutableStateOf(false) }
+    val focused = remember { mutableStateOf(false) }
     Column(modifier.width(220.dp)) {
         Card(
             onClick = onClick,
             onLongClick = onLongClick,
-            modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
+            modifier = Modifier.fillMaxWidth()
+                .focusLift(focused, focusedScale = 1.06f)
+                .onFocusChanged { focused.value = it.isFocused },
             shape = CardDefaults.shape(shape = RoundedCornerShape(10.dp)),
             border = CardDefaults.border(
                 border = Border(
@@ -228,7 +233,8 @@ fun ResumeCard(
                     border = androidx.compose.foundation.BorderStroke(2.dp, VegaPrimary),
                 ),
             ),
-            scale = CardDefaults.scale(focusedScale = 1.06f),
+            // The lift is ours (focusLift, draw phase); pin the library's own.
+            scale = CardDefaults.scale(focusedScale = 1f, pressedScale = 1f),
         ) {
             val ctx = LocalContext.current
             Box(
@@ -271,9 +277,9 @@ fun ResumeCard(
                 }
             }
         }
-        MarqueeText(
+        FocusedMarqueeText(
             text = title,
-            active = focused,
+            focused = focused,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurface,
