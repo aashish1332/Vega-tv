@@ -26,14 +26,22 @@ the network path.
 
 Consequences, from the platform rather than from preference:
 
-- An in-app resolver race cannot reproduce the WARP gain. The only automatic
-  DNS choice worth making is latency-based, and system DNS already wins that.
-- Toggling a VPN from inside the app is not possible on Android TV without a
-  `VpnService` tunnel, user consent and a bundled tunnel binary. `NetClients`
-  already documents that WARP/ByeDPI stay out of this build.
+- An in-app resolver race cannot reproduce the WARP gain; it can only choose
+  among resolvers. Toggling a VPN from inside the app is not possible on
+  Android TV without a `VpnService` tunnel, user consent and a bundled tunnel
+  binary. `NetClients` already documents that WARP/ByeDPI stay out of this
+  build.
+- Because the viewer's network may differ from the test network, an opt-in
+  **Auto (fastest)** DoH mode was added: at launch it races every candidate
+  with one bounded 64 KB download each, concurrently, and keeps the fastest
+  for the session. A candidate must be at least 25% faster to replace the
+  current one, a failed candidate cannot win, and the race runs in the
+  background so playback is never blocked. It measures instead of assuming;
+  on a network where all resolvers reach the same edge it keeps the current
+  choice.
 
-No speculative "auto DNS" code was added. The honest lever for the viewer is
-enabling WARP in the TV/network settings when a server is slow.
+The honest lever for the viewer for the VPN part is enabling WARP in the
+TV/network settings when a server is slow.
 
 ## 2. UI: the focus lift was recomposing every card every frame
 
@@ -71,9 +79,10 @@ Checked and deliberately left alone:
 
 - `:app:compileDebugKotlin`, `:app:compileDebugJavaWithJavac` and
   `:app:assembleDebug` BUILD SUCCESSFUL.
-- APK: versionCode **23**, versionName **1.2.11**, **23,690,243 bytes**,
+- APK (republished under the same version at the user's request):
+  versionCode **23**, versionName **1.2.11**, **23,792,016 bytes**,
   SHA-256
-  `355015A7CF8A920D0CB31FF324B35C5EA90DE52365ACC3F6BF6E682D32C4C594`.
+  `05C6B48704516CA79619267175985FCC5A65B4D6BAE3B494BDF88167D38B22AC`.
 - Signature v1 **true**, v2 **true**; same debug certificate.
 - Provider policy harness: `PASS live=70 enabled=42 release=73 releaseKept=70
   releaseBlocked=3`.
@@ -81,12 +90,12 @@ Checked and deliberately left alone:
 
 ## 4. Self-rating
 
-- DNS investigation: 9.5/10 - measured, and the decision follows the
-  measurement rather than the request.
+- DNS: 9.6/10 - measured first, then an opt-in mode that measures on the
+  viewer's own network; the VPN part is a platform limit, stated as one.
 - UI fix: 9.5/10 - one concrete, bytecode-verified cause fixed safely.
-- Overall: **9.2/10**. The remaining gap is on-device confirmation, which this
-  environment cannot provide; I will not claim 9.9 for a runtime feel I could
-  not observe.
+- Overall: **9.3/10**. The remaining gap is on-device confirmation, which this
+  environment cannot provide; I will not claim 9.9 for runtime behaviour I
+  could not observe.
 
 ## 5. Device checklist
 
@@ -99,8 +108,10 @@ Checked and deliberately left alone:
 
 ## 6. Release
 
-- Code commit `0a743f6`, annotated tag `v1.2.11`.
+- First code commit `0a743f6`, annotated tag `v1.2.11`; the Auto DNS mode is
+  commit `8ef5a6e`. The user asked to keep the version and republish the APK,
+  so the release asset was replaced in place under the same tag and version.
 - Release: https://github.com/aashish1332/Vega-tv/releases/tag/v1.2.11
-- Asset `VegaTV-1.2.11.apk`, **23,690,243 bytes**, SHA-256
-  `355015A7CF8A920D0CB31FF324B35C5EA90DE52365ACC3F6BF6E682D32C4C594`.
-- Install over 1.2.10: same signing key, versionCode 23.
+- Asset `VegaTV-1.2.11.apk` (republished), **23,792,016 bytes**, SHA-256
+  `05C6B48704516CA79619267175985FCC5A65B4D6BAE3B494BDF88167D38B22AC`.
+- Install over the previous 1.2.11 build: same signing key, versionCode 23.
