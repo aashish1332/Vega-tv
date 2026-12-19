@@ -294,12 +294,26 @@ fun SettingsScreen(onBack: () -> Unit) {
         item(key = "net-doh") {
             Text("DNS over HTTPS", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
-                listOf("off" to "Off", "cloudflare" to "Cloudflare", "google" to "Google", "custom" to "Custom").forEach { (v, l) ->
+                listOf(
+                    "off" to "Off",
+                    "auto" to "Auto (fastest)",
+                    "cloudflare" to "Cloudflare",
+                    "google" to "Google",
+                    "custom" to "Custom",
+                ).forEach { (v, l) ->
                     Button(onClick = {
                         scope.launch {
                             ServiceLocator.settings.setDoh(v, dohUrlEdit)
+                            status = if (v == "auto") {
+                                "Measuring DNS candidates…"
+                            } else {
+                                "DNS updated ✓"
+                            }
                             NetClients.refresh(ctx)
-                            status = "DNS updated ✓"
+                            if (v == "auto") {
+                                status = "DNS updated ✓ (auto: " +
+                                    NetClients.autoChoice.ifBlank { "kept current" } + ")"
+                            }
                         }
                     }) { Text((if (doh.first == v) "✓ " else "") + l) }
                 }
