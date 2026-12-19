@@ -88,4 +88,7 @@ dependencies {
 
     // Datastore (watchlist / resume / prefs)
     implementation("androidx.datastore:datastore-preferences:1.1.1")
+
+    // JVM unit tests for pure logic (no Android framework needed)
+    testImplementation("junit:junit:4.13.2")
 }

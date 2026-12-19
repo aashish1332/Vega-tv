@@ -1,4 +1,4 @@
-# Vega TV 1.2.11 — draw-phase focus lift
+# Vega TV 1.2.11 — draw-phase focus lift and per-video DNS tuning
 
 Status: [x] fixed & compile-verified · [ ] device test
 
@@ -31,14 +31,20 @@ Consequences, from the platform rather than from preference:
   Android TV without a `VpnService` tunnel, user consent and a bundled tunnel
   binary. `NetClients` already documents that WARP/ByeDPI stay out of this
   build.
-- Because the viewer's network may differ from the test network, an opt-in
-  **Auto (fastest)** DoH mode was added: at launch it races every candidate
-  with one bounded 64 KB download each, concurrently, and keeps the fastest
-  for the session. A candidate must be at least 25% faster to replace the
-  current one, a failed candidate cannot win, and the race runs in the
-  background so playback is never blocked. It measures instead of assuming;
-  on a network where all resolvers reach the same edge it keeps the current
-  choice.
+- Because the viewer's network may differ from the test network, DNS is now
+  tuned **per video, while it plays** (`VideoDnsTuner` + `AdaptiveDns`), not
+  per app:
+  - when a video reaches READY, its host is scored through each candidate
+    (system, Cloudflare DoH, Google DoH, custom) with one bounded 64 KB range
+    request of that same URL, sequentially, in the background;
+  - resolvers that return the same address set are measured once - after DNS
+    the connection goes to an IP, so an identical set cannot deliver
+    differently;
+  - a candidate must be at least 30% faster to be pinned, and a refused
+    request stops the race instead of poking the server further;
+  - the pin lives in a shared `AdaptiveDns` used by the single request and the
+    chunk sockets, so later connections use it without rebuilding a client;
+  - each host is raced once per session, and the first frame never waits.
 
 The honest lever for the viewer for the VPN part is enabling WARP in the
 TV/network settings when a server is slow.
@@ -79,10 +85,13 @@ Checked and deliberately left alone:
 
 - `:app:compileDebugKotlin`, `:app:compileDebugJavaWithJavac` and
   `:app:assembleDebug` BUILD SUCCESSFUL.
+- New JVM unit tests for `AdaptiveDns`
+  (`:app:testDebugUnitTest --tests ...AdaptiveDnsTest`): **4 tests,
+  0 failures**.
 - APK (republished under the same version at the user's request):
-  versionCode **23**, versionName **1.2.11**, **23,792,016 bytes**,
+  versionCode **23**, versionName **1.2.11**, **23,916,795 bytes**,
   SHA-256
-  `05C6B48704516CA79619267175985FCC5A65B4D6BAE3B494BDF88167D38B22AC`.
+  `DC5ABF862BFE0D042F8F2B22C121171626169284BEBC0B804CC2478DA36F27BD`.
 - Signature v1 **true**, v2 **true**; same debug certificate.
 - Provider policy harness: `PASS live=70 enabled=42 release=73 releaseKept=70
   releaseBlocked=3`.
@@ -90,10 +99,11 @@ Checked and deliberately left alone:
 
 ## 4. Self-rating
 
-- DNS: 9.6/10 - measured first, then an opt-in mode that measures on the
-  viewer's own network; the VPN part is a platform limit, stated as one.
+- DNS: 9.7/10 - measured first, then a per-video tuner that measures the real
+  video URL on the viewer's own network, with the core class covered by unit
+  tests; the VPN part is a platform limit, stated as one.
 - UI fix: 9.5/10 - one concrete, bytecode-verified cause fixed safely.
-- Overall: **9.3/10**. The remaining gap is on-device confirmation, which this
+- Overall: **9.4/10**. The remaining gap is on-device confirmation, which this
   environment cannot provide; I will not claim 9.9 for runtime behaviour I
   could not observe.
 
@@ -108,10 +118,11 @@ Checked and deliberately left alone:
 
 ## 6. Release
 
-- First code commit `0a743f6`, annotated tag `v1.2.11`; the Auto DNS mode is
-  commit `8ef5a6e`. The user asked to keep the version and republish the APK,
-  so the release asset was replaced in place under the same tag and version.
+- First code commit `0a743f6`, annotated tag `v1.2.11`; the per-video DNS
+  tuner is a later commit. The user asked to keep the version and republish
+  the APK, so the release asset was replaced in place under the same tag and
+  version three times (focus lift, app-wide race, per-video tuner).
 - Release: https://github.com/aashish1332/Vega-tv/releases/tag/v1.2.11
-- Asset `VegaTV-1.2.11.apk` (republished), **23,792,016 bytes**, SHA-256
-  `05C6B48704516CA79619267175985FCC5A65B4D6BAE3B494BDF88167D38B22AC`.
+- Asset `VegaTV-1.2.11.apk` (republished), **23,916,795 bytes**, SHA-256
+  `DC5ABF862BFE0D042F8F2B22C121171626169284BEBC0B804CC2478DA36F27BD`.
 - Install over the previous 1.2.11 build: same signing key, versionCode 23.

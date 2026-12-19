@@ -104,6 +104,7 @@ import androidx.tv.material3.IconButton
 import androidx.tv.material3.IconButtonDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -114,6 +115,7 @@ import tv.vega.tv.data.ServiceLocator
 import tv.vega.tv.data.diag.DiagLog
 import tv.vega.tv.data.history.WatchEntry
 import tv.vega.tv.data.net.NetClients
+import tv.vega.tv.data.net.VideoDnsTuner
 import tv.vega.tv.data.model.VegaStream
 import tv.vega.tv.data.model.SkipInterval
 import tv.vega.tv.data.model.identityKey
@@ -468,6 +470,9 @@ fun PlayerScreen(
             sharedHttp.connectionPool.evictAll()
         }
     }
+    // Per-video resolver measurement: once playback is running, the host is
+    // scored through each DNS candidate and the fastest is pinned for it.
+    val dnsTuner = remember { VideoDnsTuner(sharedHttp, NetClients.adaptiveDns) }
     // A progressive video starts on one proven request and is handed to
     // ordered 1->8 MB chunks only after a second range request has also
     // delivered. Chunks normally use separate HTTP/1.1 sockets; when the
@@ -647,6 +652,22 @@ fun PlayerScreen(
                     // may run without delaying the start, including during a
                     // later rebuffer where parallel is most useful.
                     bufferSignals.playbackReady.set(true)
+                    // Score this video's host through each DNS candidate in the
+                    // background. The first frame is already playing, and the
+                    // tuner only pins a resolver that measured clearly faster.
+                    val currentLink = player.currentMediaItem
+                        ?.localConfiguration?.uri?.toString().orEmpty()
+                    if (currentLink.isNotBlank() &&
+                        !currentLink.contains(".m3u8", ignoreCase = true)
+                    ) {
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                dnsTuner.tune(currentLink) { client ->
+                                    mediaFactory(client).createDataSource()
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

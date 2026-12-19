@@ -294,26 +294,12 @@ fun SettingsScreen(onBack: () -> Unit) {
         item(key = "net-doh") {
             Text("DNS over HTTPS", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
-                listOf(
-                    "off" to "Off",
-                    "auto" to "Auto (fastest)",
-                    "cloudflare" to "Cloudflare",
-                    "google" to "Google",
-                    "custom" to "Custom",
-                ).forEach { (v, l) ->
+                listOf("off" to "Off", "cloudflare" to "Cloudflare", "google" to "Google", "custom" to "Custom").forEach { (v, l) ->
                     Button(onClick = {
                         scope.launch {
                             ServiceLocator.settings.setDoh(v, dohUrlEdit)
-                            status = if (v == "auto") {
-                                "Measuring DNS candidates…"
-                            } else {
-                                "DNS updated ✓"
-                            }
                             NetClients.refresh(ctx)
-                            if (v == "auto") {
-                                status = "DNS updated ✓ (auto: " +
-                                    NetClients.autoChoice.ifBlank { "kept current" } + ")"
-                            }
+                            status = "DNS updated ✓"
                         }
                     }) { Text((if (doh.first == v) "✓ " else "") + l) }
                 }
@@ -335,7 +321,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }, modifier = Modifier.padding(top = 8.dp)) { Text("Save") }
             }
             Text(
-                "WARP/ByeDPI need device VPN apps on TV — use Android Private DNS for the same effect.",
+                "WARP/ByeDPI need device VPN apps on TV — use Android Private DNS for the same effect. " +
+                    "While a video plays, the app also measures its host and pins the fastest resolver for it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp),
