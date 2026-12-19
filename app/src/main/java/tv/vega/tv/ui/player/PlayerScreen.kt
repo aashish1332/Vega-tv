@@ -295,6 +295,8 @@ fun PlayerScreen(
     // the source pick; a manual MENU ▸ Audio choice still wins for this stream.
     val audioLanguage by ServiceLocator.settings.audioLanguage
         .collectAsStateWithLifecycle(initialValue = "hi")
+    val dnsTune by ServiceLocator.settings.dnsTune
+        .collectAsStateWithLifecycle(initialValue = false)
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
@@ -661,9 +663,11 @@ fun PlayerScreen(
                     // resolver; the first frame is already playing meanwhile.
                     val currentLink = player.currentMediaItem
                         ?.localConfiguration?.uri?.toString().orEmpty()
-                    if (currentLink.isBlank() ||
+                    if (!dnsTune ||
+                        currentLink.isBlank() ||
                         currentLink.contains(".m3u8", ignoreCase = true)
                     ) {
+                        // No measurement: the parallel probe must not wait.
                         bufferSignals.dnsSettled.set(true)
                     } else {
                         scope.launch(Dispatchers.IO) {

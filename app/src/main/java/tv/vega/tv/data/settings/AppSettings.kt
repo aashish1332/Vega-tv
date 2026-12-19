@@ -27,6 +27,7 @@ class AppSettings(private val context: Context) {
     private val audioLanguageKey = stringPreferencesKey("audio_language")
     private val providerFilterKey = stringPreferencesKey("provider_filter")
     private val familyFilterKey = booleanPreferencesKey("family_filter")
+    private val dnsTuneKey = booleanPreferencesKey("dns_tune_per_video")
 
     val useExternalPlayer: Flow<Boolean> =
         context.settingsStore.data.map { it[useExternal] ?: false }
@@ -102,8 +103,17 @@ class AppSettings(private val context: Context) {
     val familyFilter: Flow<Boolean> =
         context.settingsStore.data.map { it[familyFilterKey] ?: true }
 
+    /**
+     * Off by default. When on, the player measures the playing video's host
+     * through each DNS candidate and pins the fastest for that host. It costs
+     * a few extra range requests, so it is a choice, not a default.
+     */
+    val dnsTune: Flow<Boolean> =
+        context.settingsStore.data.map { it[dnsTuneKey] ?: false }
+
     suspend fun snapshotDoh(): Pair<String, String> = doh.first()
     suspend fun snapshotKey(): String = tmdbApiKey.first()
+    suspend fun snapshotDnsTune(): Boolean = dnsTune.first()
 
     suspend fun setExternal(v: Boolean) {
         context.settingsStore.edit { it[useExternal] = v }
@@ -119,6 +129,10 @@ class AppSettings(private val context: Context) {
 
     suspend fun setDoh(mode: String, url: String = "") {
         context.settingsStore.edit { it[dohMode] = mode; it[dohUrl] = url.trim() }
+    }
+
+    suspend fun setDnsTune(v: Boolean) {
+        context.settingsStore.edit { it[dnsTuneKey] = v }
     }
 
     suspend fun setSubtitleStyle(s: SubtitleStyle) {

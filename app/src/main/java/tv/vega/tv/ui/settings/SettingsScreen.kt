@@ -77,6 +77,8 @@ fun SettingsScreen(onBack: () -> Unit) {
         .collectAsStateWithLifecycle(initialValue = "hi")
     val familyFilter by ServiceLocator.settings.familyFilter
         .collectAsStateWithLifecycle(initialValue = true)
+    val dnsTune by ServiceLocator.settings.dnsTune
+        .collectAsStateWithLifecycle(initialValue = false)
 
     var tmdbEdit by remember(tmdb) { mutableStateOf(tmdb) }
     var dohUrlEdit by remember(doh) { mutableStateOf(doh.second) }
@@ -321,11 +323,20 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }, modifier = Modifier.padding(top = 8.dp)) { Text("Save") }
             }
             Text(
-                "WARP/ByeDPI need device VPN apps on TV — use Android Private DNS for the same effect. " +
-                    "While a video plays, the app also measures its host and pins the fastest resolver for it.",
+                "WARP is the VPN mode of Cloudflare's 1.1.1.1 app: install it on the TV and enable WARP there. " +
+                    "An app cannot switch another app's VPN on, and Android allows one VPN at a time.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp),
+            )
+        }
+        item(key = "net-dns-tune") {
+            SwitchRow(
+                title = "Measure DNS per video",
+                desc = "Scores this video's host through each resolver and pins the fastest for it. " +
+                    "Off by default: it costs a few extra range requests while the video plays.",
+                checked = dnsTune,
+                onChange = { scope.launch { ServiceLocator.settings.setDnsTune(it) } },
             )
         }
 
