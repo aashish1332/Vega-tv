@@ -43,7 +43,14 @@ Consequences, from the platform rather than from preference:
   - a candidate must be at least 30% faster to be pinned, and a refused
     request stops the race instead of poking the server further;
   - the pin lives in a shared `AdaptiveDns` used by the single request and the
-    chunk sockets, so later connections use it without rebuilding a client;
+    chunk sockets (the HTTP/1.1 chunk client inherits it through
+    `newBuilder`), so later connections use it without rebuilding a client;
+  - the tuner waits 25 s after READY - the probe's 20 s hard cap plus margin -
+    so it never competes with the parallel proof or provokes refusals while
+    the probe is deciding;
+  - each measurement client gets its own connection pool, so evicting the
+    probe's sockets can never touch the player's or the chunk engine's
+    connections;
   - each host is raced once per session, and the first frame never waits.
 
 The honest lever for the viewer for the VPN part is enabling WARP in the
@@ -89,9 +96,9 @@ Checked and deliberately left alone:
   (`:app:testDebugUnitTest --tests ...AdaptiveDnsTest`): **4 tests,
   0 failures**.
 - APK (republished under the same version at the user's request):
-  versionCode **23**, versionName **1.2.11**, **23,916,795 bytes**,
+  versionCode **23**, versionName **1.2.11**, **24,054,419 bytes**,
   SHA-256
-  `DC5ABF862BFE0D042F8F2B22C121171626169284BEBC0B804CC2478DA36F27BD`.
+  `E0E207F22F22ACC468A8ECB9030405A172A13138D66AE3C621149BDA852B4D80`.
 - Signature v1 **true**, v2 **true**; same debug certificate.
 - Provider policy harness: `PASS live=70 enabled=42 release=73 releaseKept=70
   releaseBlocked=3`.
@@ -123,6 +130,6 @@ Checked and deliberately left alone:
   the APK, so the release asset was replaced in place under the same tag and
   version three times (focus lift, app-wide race, per-video tuner).
 - Release: https://github.com/aashish1332/Vega-tv/releases/tag/v1.2.11
-- Asset `VegaTV-1.2.11.apk` (republished), **23,916,795 bytes**, SHA-256
-  `DC5ABF862BFE0D042F8F2B22C121171626169284BEBC0B804CC2478DA36F27BD`.
+- Asset `VegaTV-1.2.11.apk` (republished), **24,054,419 bytes**, SHA-256
+  `E0E207F22F22ACC468A8ECB9030405A172A13138D66AE3C621149BDA852B4D80`.
 - Install over the previous 1.2.11 build: same signing key, versionCode 23.

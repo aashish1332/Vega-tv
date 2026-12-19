@@ -105,8 +105,11 @@ class VideoDnsTuner(
         url: String,
         sourceFor: (OkHttpClient) -> DataSource,
     ): Double {
+        // An own pool: OkHttpClient.newBuilder() would share the player's pool,
+        // and evicting this probe's connections must never touch playback's.
         val client = base.newBuilder()
             .dns(dns)
+            .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
             .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
             .build()

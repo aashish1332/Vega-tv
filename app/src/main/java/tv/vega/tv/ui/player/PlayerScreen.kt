@@ -661,6 +661,13 @@ fun PlayerScreen(
                         !currentLink.contains(".m3u8", ignoreCase = true)
                     ) {
                         scope.launch(Dispatchers.IO) {
+                            // 25 s is the parallel probe's 20 s hard cap plus a
+                            // margin: the tuner must never compete with the
+                            // proof or provoke refusals while it runs. The
+                            // pin still lands before most chunk connections
+                            // are opened, because the engine creates them as
+                            // the window advances.
+                            delay(25_000L)
                             runCatching {
                                 dnsTuner.tune(currentLink) { client ->
                                     mediaFactory(client).createDataSource()
