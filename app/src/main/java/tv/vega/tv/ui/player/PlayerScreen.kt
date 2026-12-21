@@ -1179,16 +1179,21 @@ fun PlayerScreen(
     LaunchedEffect(sel?.link, tracksRev, audioLanguage) {
         val cur = sel ?: return@LaunchedEffect
         if (audioAppliedFor == cur.link) return@LaunchedEffect
-        val groups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        // Supported groups only: DefaultTrackSelector already keeps tracks the
+        // device cannot decode out of the selection, and forcing an override
+        // onto one turns a playable film into an audio-init failure.
+        val groups = player.currentTracks.groups.filter {
+            it.type == C.TRACK_TYPE_AUDIO && it.isSupported
+        }
         if (groups.isEmpty()) return@LaunchedEffect
         val selectedIsPreferred = groups.any { g ->
-            g.isSelected && (0 until g.length).any {
-                audioTrackMatches(g.getTrackFormat(it), audioLanguage)
+            g.isSelected && (0 until g.length).any { i ->
+                g.isTrackSupported(i) && audioTrackMatches(g.getTrackFormat(i), audioLanguage)
             }
         }
         val preferred = groups.firstNotNullOfOrNull { g ->
             (0 until g.length).firstOrNull { i ->
-                audioTrackMatches(g.getTrackFormat(i), audioLanguage)
+                g.isTrackSupported(i) && audioTrackMatches(g.getTrackFormat(i), audioLanguage)
             }?.let { i -> g to i }
         }
         audioAppliedFor = cur.link
@@ -2928,6 +2933,9 @@ private fun AudioList(player: ExoPlayer, trackSelector: DefaultTrackSelector) {
                 if (g.isSelected) append("✓ ")
                 append(f.label ?: f.language?.uppercase() ?: "Track ${i + 1}")
                 if (f.channelCount > 0) append(" · ${f.channelCount}ch")
+                // Still selectable: some boxes report passthrough codecs as
+                // unsupported yet play them. The label is the warning.
+                if (!g.isTrackSupported(i)) append(" · unsupported")
             }
             Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
                 Button(

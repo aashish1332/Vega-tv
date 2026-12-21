@@ -66,7 +66,10 @@ fun playbackErrorMessage(error: PlaybackException): String {
         PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
         PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
         ->
-            "This stream's format is not supported by the player. Choose another server."
+            // Usually a server that answered with a web page (quota, challenge,
+            // expired link) or a container the extractor does not know.
+            "This video's format is not supported by the player. The server may " +
+                "have sent a web page instead. Choose another server."
 
         PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
         PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
