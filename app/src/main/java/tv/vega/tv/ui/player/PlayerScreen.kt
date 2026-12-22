@@ -310,6 +310,10 @@ fun PlayerScreen(
     }
     var playError by remember { mutableStateOf<String?>(null) }
     var rawPlayError by remember { mutableStateOf<String?>(null) }
+    // The Media3 code behind the last raw error, for the one automatic
+    // re-resolve a hard HTTP refusal earns.
+    var lastErrorCode by remember { mutableIntStateOf(0) }
+    var autoReloaded by remember(PlaybackSession.startIndex) { mutableStateOf(false) }
     // Mirrored from the player each tick *and* set on the button press itself,
     // so the play/pause glyph flips on the keypress rather than up to 200ms
     // later when the clock next runs.
@@ -629,6 +633,7 @@ fun PlayerScreen(
                 // DRM failures and every other media failure get a sentence a
                 // viewer can act on. The raw code and cause stay in logcat.
                 Log.w("VegaPlayer", "Playback error ${error.errorCodeName}", error)
+                lastErrorCode = error.errorCode
                 showError.value(playbackErrorMessage(error))
             }
 
@@ -1228,6 +1233,27 @@ fun PlayerScreen(
             ?: cur.link
         val failed = failedLinks + currentLink
         failedLinks = failed
+        // A hard HTTP refusal (403/404/410) usually means the signed URL or
+        // token expired, and a fresh provider resolve is exactly what an app
+        // relaunch does. Do it once automatically, even after playback
+        // started: the stream is dead, not merely slow. The second failure
+        // stays visible for the viewer.
+        val reloadable =
+            lastErrorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                lastErrorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
+        if (!autoReloaded && reloadable) {
+            autoReloaded = true
+            val pos = player.currentPosition
+            if (pos > 0) PlaybackSession.resumePositionMs = pos
+            playError = null
+            rawPlayError = null
+            failedLinks = emptySet()
+            autoFailoverAllowed = false
+            failoverLabel = "Refreshing stream…"
+            vm.load()
+            touch()
+            return@LaunchedEffect
+        }
         if (!autoFailoverAllowed) {
             // Playback had already started (or the viewer chose this
             // server): stop here and make the choice explicit.
