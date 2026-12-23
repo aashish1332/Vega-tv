@@ -439,20 +439,28 @@ return JSON.stringify({catalog:out.catalog,genres:out.genres,catalogType:out.cat
                         ?.replace("\u2028", "\\u2028")?.replace("\u2029", "\\u2029")
                         ?: "{}"
                     evalString("window.providerGlobal=$stateJson", 10_000)
-                    // Upload code as base64 chunks, then eval once in-page.
-                    evalString("window.__code=''", 10_000)
+                    // Upload code as base64 chunks, then decode them as UTF-8
+                    // and eval once in-page. atob returns a Latin-1 binary
+                    // string, so evaling its chunks directly corrupted every
+                    // non-ASCII character in provider source (the "•" that
+                    // formatSeasonLinks puts between season labels became
+                    // "â€¢" on screen). Base64 is ASCII, so the chunks can
+                    // split freely; only the final decode must run once, on
+                    // the whole text.
+                    evalString("window.__b64=''", 10_000)
                     val bytes = moduleCode.toByteArray(Charsets.UTF_8)
                     val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
                     var i = 0
                     val chunk = 150_000
                     while (i < b64.length) {
                         val part = b64.substring(i, minOf(i + chunk, b64.length))
-                        evalString("window.__code+=atob(\"$part\")", 15_000)
+                        evalString("window.__b64+=\"$part\"", 15_000)
                         i += chunk
                     }
                     val loadResult = evalString(
-                        "(function(){try{(function(exports,module,require,__awaiter,providerGlobal){eval(window.__code);})(window.__vegaExports,window.__vegaModule,function(){return {};},window.__awaiter,window.providerGlobal);window.__code='';return 'ok';}" +
-                            "catch(e){window.__code='';" +
+                        "(function(){try{window.__code=new TextDecoder('utf-8').decode(__b64ToBytes(window.__b64));window.__b64='';" +
+                            "(function(exports,module,require,__awaiter,providerGlobal){eval(window.__code);})(window.__vegaExports,window.__vegaModule,function(){return {};},window.__awaiter,window.providerGlobal);window.__code='';return 'ok';}" +
+                            "catch(e){window.__code='';window.__b64='';" +
                             // Message alone is not enough for a ReferenceError: report
                             // the first few stack frames so we learn *where* it broke.
                             "return 'ERR:'+String((e&&e.message)||e)+' @ '+String((e&&e.stack||'').split('\\n').slice(0,3).join(' | '));}})()",

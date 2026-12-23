@@ -6,12 +6,13 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.dnsoverhttps.DnsOverHttps
 import tv.vega.tv.data.settings.AppSettings
+import tv.vega.tv.data.settings.ProxyPref
 import java.util.concurrent.TimeUnit
 
 /**
- * Shared HTTP stack honoring the DoH setting (mirrors web DnsPreference for
- * DNS-over-HTTPS; WARP/ByeDPI are device VPN binaries and stay out of the
- * lightweight TV build - system Private DNS covers the same need).
+ * Shared HTTP stack honoring the DoH and WARP-proxy settings (mirrors web
+ * DnsPreference for DNS-over-HTTPS; WARP itself is a device VPN binary and is
+ * not embedded - the app can route through a local WARP client's proxy).
  *
  * Every client built here shares [adaptiveDns], so a resolver that measured
  * fastest for one video host ([VideoDnsTuner]) applies to the single request
@@ -30,10 +31,14 @@ object NetClients {
     @Volatile
     var http: OkHttpClient = build(null)
 
-    fun build(doh: Pair<String, String>?): OkHttpClient {
+    fun build(doh: Pair<String, String>?, proxy: ProxyPref = ProxyPref()): OkHttpClient {
         val b = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+        // A WARP/VPN client on the TV exposes a local proxy; routing through it
+        // changes this app's exit IP (and so Pixeldrain's per-IP quota) without
+        // embedding the tunnel. The player's clients derive from this one.
+        proxy.toProxy()?.let { b.proxy(it) }
         val url = when (doh?.first ?: "off") {
             "cloudflare" -> "https://cloudflare-dns.com/dns-query"
             "google" -> "https://dns.google/dns-query"
@@ -55,9 +60,10 @@ object NetClients {
 
     suspend fun refresh(context: Context) {
         runCatching {
+            val settings = AppSettings(context.applicationContext)
             // A changed resolver setting makes measured pins stale.
             adaptiveDns.clear()
-            http = build(AppSettings(context.applicationContext).snapshotDoh())
+            http = build(settings.snapshotDoh(), settings.snapshotProxy())
         }
     }
 }

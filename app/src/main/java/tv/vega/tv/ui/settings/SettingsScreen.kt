@@ -43,7 +43,9 @@ import kotlinx.coroutines.withContext
 import tv.vega.tv.data.ServiceLocator
 import tv.vega.tv.data.diag.DiagLog
 import tv.vega.tv.data.net.NetClients
+import tv.vega.tv.data.settings.ProxyPref
 import tv.vega.tv.data.settings.SubtitleStyle
+import tv.vega.tv.data.warp.WarpApi
 import tv.vega.tv.data.update.ApkUpdater
 import tv.vega.tv.data.update.ReleaseInfo
 import tv.vega.tv.data.update.UpdateApi
@@ -67,6 +69,12 @@ fun SettingsScreen(onBack: () -> Unit) {
         .collectAsStateWithLifecycle(initialValue = SubtitleStyle())
     val doh by ServiceLocator.settings.doh
         .collectAsStateWithLifecycle(initialValue = "off" to "")
+    val proxy by ServiceLocator.settings.proxy
+        .collectAsStateWithLifecycle(initialValue = ProxyPref())
+    val warpConfig by ServiceLocator.settings.warpConfig
+        .collectAsStateWithLifecycle(initialValue = "")
+    val warpAuto by ServiceLocator.settings.warpAuto
+        .collectAsStateWithLifecycle(initialValue = true)
     val tmdb by ServiceLocator.settings.tmdbApiKey
         .collectAsStateWithLifecycle(initialValue = "")
     val preferBest by ServiceLocator.settings.preferBestQuality
@@ -82,6 +90,8 @@ fun SettingsScreen(onBack: () -> Unit) {
 
     var tmdbEdit by remember(tmdb) { mutableStateOf(tmdb) }
     var dohUrlEdit by remember(doh) { mutableStateOf(doh.second) }
+    var proxyHostEdit by remember(proxy) { mutableStateOf(proxy.host) }
+    var proxyPortEdit by remember(proxy) { mutableStateOf(proxy.port.toString()) }
     var status by remember { mutableStateOf<String?>(null) }
     var updateInfo by remember { mutableStateOf<String?>(null) }
     var pendingRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -322,12 +332,95 @@ fun SettingsScreen(onBack: () -> Unit) {
                     }
                 }, modifier = Modifier.padding(top = 8.dp)) { Text("Save") }
             }
+        }
+        item(key = "net-warp") {
+            Text("WARP / VPN proxy", style = MaterialTheme.typography.titleMedium)
             Text(
-                "WARP is the VPN mode of Cloudflare's 1.1.1.1 app: install it on the TV and enable WARP there. " +
-                    "An app cannot switch another app's VPN on, and Android allows one VPN at a time.",
+                "WARP cannot run inside this app, and Android allows one VPN at a time. " +
+                    "Run a WARP client on the TV (usque-app supports Android TV) and either " +
+                    "enable its system VPN or point this at its local proxy. A WARP exit IP " +
+                    "also resets Pixeldrain's per-IP download quota.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                listOf("off" to "Off", "socks5" to "SOCKS5", "http" to "HTTP").forEach { (v, l) ->
+                    Button(onClick = {
+                        scope.launch {
+                            ServiceLocator.settings.setProxy(
+                                v, proxyHostEdit, proxyPortEdit.toIntOrNull() ?: 1080,
+                            )
+                            NetClients.refresh(ctx)
+                            status = if (v == "off") "Proxy off ✓" else "Proxy set ✓"
+                        }
+                    }) { Text((if (proxy.mode == v) "✓ " else "") + l) }
+                }
+            }
+            if (proxy.mode != "off") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                    OutlinedTextField(
+                        value = proxyHostEdit,
+                        onValueChange = { proxyHostEdit = it },
+                        placeholder = { Text("127.0.0.1") },
+                        singleLine = true,
+                        modifier = Modifier.width(220.dp),
+                    )
+                    OutlinedTextField(
+                        value = proxyPortEdit,
+                        onValueChange = { proxyPortEdit = it.filter { c -> c.isDigit() } },
+                        placeholder = { Text("1080") },
+                        singleLine = true,
+                        modifier = Modifier.width(120.dp),
+                    )
+                    Button(onClick = {
+                        scope.launch {
+                            ServiceLocator.settings.setProxy(
+                                proxy.mode, proxyHostEdit, proxyPortEdit.toIntOrNull() ?: 1080,
+                            )
+                            NetClients.refresh(ctx)
+                            status = "Proxy saved ✓"
+                        }
+                    }) { Text("Save") }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text("WARP tunnel (player)", style = MaterialTheme.typography.titleMedium)
+            Text(
+                if (warpConfig.isBlank()) {
+                    "Not set up. Registering creates a free WARP device; the player then tests it against the default path and keeps it only when it is faster."
+                } else {
+                    "Configured. The player tests it each session and drops it when it is slower."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                Button(onClick = {
+                    scope.launch {
+                        status = "Registering WARP…"
+                        val cfg = withContext(Dispatchers.IO) { WarpApi.register() }
+                        if (cfg != null) {
+                            ServiceLocator.settings.setWarpConfig(cfg.toIni())
+                            status = "WARP ready ✓"
+                        } else {
+                            status = "WARP registration failed"
+                        }
+                    }
+                }) { Text(if (warpConfig.isBlank()) "Set up WARP" else "Re-register") }
+                if (warpConfig.isNotBlank()) {
+                    Button(onClick = {
+                        scope.launch {
+                            ServiceLocator.settings.setWarpConfig("")
+                            status = "WARP removed"
+                        }
+                    }) { Text("Remove") }
+                }
+            }
+            SwitchRow(
+                title = "Check WARP speed in player",
+                desc = "Compares the default path with the WARP tunnel on each player session and keeps the faster one.",
+                checked = warpAuto,
+                onChange = { scope.launch { ServiceLocator.settings.setWarpAuto(it) } },
             )
         }
         item(key = "net-dns-tune") {

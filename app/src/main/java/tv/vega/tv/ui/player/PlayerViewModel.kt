@@ -266,29 +266,40 @@ class PlayerViewModel : ViewModel() {
                 switchTargetLink = null
                 _nextError.value = null
                 _switching.value = null
-                val preferredIndex = streams.indexOfFirst {
+                // Saved-only mirrors carry URLs signed when the history row
+                // was written; they stay selectable but must never win an
+                // automatic pick. Auto-selection stays inside the fresh
+                // resolve whenever it returned anything.
+                val freshLinks = resolved.map { it.link }.toHashSet()
+                val autoIndices = streams.indices
+                    .filter { streams[it].link in freshLinks }
+                    .ifEmpty { streams.indices.toList() }
+                val autoPool = autoIndices.map { streams[it] }
+                val preferredIndex = autoPool.indexOfFirst {
                     it.identityKey() == PlaybackSession.preferredStreamKey &&
                         it.drmUnsupportedReason() == null
                 }
                 when {
                     streams.isEmpty() -> autoSelect(0)
                     userPicked -> index = index.coerceIn(0, streams.lastIndex)
-                    preferredIndex >= 0 -> autoSelect(preferredIndex)
+                    preferredIndex >= 0 -> autoSelect(autoIndices[preferredIndex])
                     preferBest -> {
                         // Skip renditions whose DRM this device cannot open: an
                         // unsupported DRM server must never win the automatic
                         // pick and dead-end playback.
-                        autoSelect(bestPlayableIndex(streams, maxPlaybackHeight))
+                        autoSelect(
+                            autoIndices[bestPlayableIndex(autoPool, maxPlaybackHeight)],
+                        )
                     }
                     else -> {
                         // "First server first" must still skip a rendition this
                         // device cannot decrypt: it is a guaranteed black screen,
                         // not a preference.
-                        val firstPlayable = streams.indexOfFirst {
+                        val firstPlayable = autoPool.indexOfFirst {
                             it.drmUnsupportedReason() == null
                         }
                         index = if (firstPlayable >= 0) {
-                            firstPlayable
+                            autoIndices[firstPlayable]
                         } else {
                             index.coerceIn(0, streams.lastIndex)
                         }
@@ -518,6 +529,19 @@ private fun mergeSavedStreams(
  * difference between instant playback and a spinner that fills a 30s buffer;
  * the other hosts commonly named by these providers are redirectors.
  */
+/** How long a Pixeldrain throttle keeps it out of automatic picks. */
+private const val PIXELDRAIN_COOLDOWN_MS = 3 * 60 * 60 * 1000L
+
+/**
+ * True while a recent Pixeldrain throttle should demote it. The free quota is
+ * per IP over 24 h, so the server stays slow until the window slides or the
+ * exit IP changes; picking it first just rebuffers.
+ */
+internal fun pixeldrainThrottled(): Boolean =
+    PlaybackSession.pixeldrainThrottledAt > 0L &&
+        System.currentTimeMillis() - PlaybackSession.pixeldrainThrottledAt <
+        PIXELDRAIN_COOLDOWN_MS
+
 internal fun isPixeldrain(s: VegaStream): Boolean =
     streamHost(s.link).contains("pixeldrain.", ignoreCase = true)
 
@@ -527,7 +551,7 @@ internal fun isPixeldrain(s: VegaStream): Boolean =
  * each group, and so server indexes do not shuffle between episodes.
  */
 internal fun preferPixeldrain(streams: List<VegaStream>): List<VegaStream> =
-    if (streams.none(::isPixeldrain)) streams
+    if (pixeldrainThrottled() || streams.none(::isPixeldrain)) streams
     else streams.sortedBy { if (isPixeldrain(it)) 0 else 1 }
 
 /**
@@ -593,7 +617,9 @@ internal fun bestIndexForDisplay(streams: List<VegaStream>, maxHeight: Int): Int
 internal fun bestPlayableIndex(streams: List<VegaStream>, maxHeight: Int): Int {
     val playable = streams.indices.filter { streams[it].drmUnsupportedReason() == null }
     if (playable.isEmpty()) return bestIndexForDisplay(streams, maxHeight)
-    val preferred = playable.filter { isPixeldrain(streams[it]) }.ifEmpty { playable }
+    val preferred = playable
+        .filter { !pixeldrainThrottled() && isPixeldrain(streams[it]) }
+        .ifEmpty { playable }
     return preferred[bestIndexForDisplay(preferred.map { streams[it] }, maxHeight)]
 }
 

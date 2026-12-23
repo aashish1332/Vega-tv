@@ -13,8 +13,8 @@ android {
         applicationId = "tv.vega.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 28
-        versionName = "1.2.16"
+        versionCode = 29
+        versionName = "1.2.17"
     }
 
     buildTypes {
@@ -79,6 +79,10 @@ dependencies {
     implementation("com.squareup.retrofit2:converter-kotlinx-serialization:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jsoup:jsoup:1.18.1")
+
+    // WARP tunnel (official embeddable WireGuard engine) for the
+    // player-owned VPN: the player brings WARP up only while it plays.
+    implementation("com.wireguard.android:tunnel:1.0.20230427")
 
     // Images
     implementation("io.coil-kt:coil-compose:2.7.0")

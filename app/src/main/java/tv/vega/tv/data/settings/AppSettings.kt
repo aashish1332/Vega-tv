@@ -28,6 +28,11 @@ class AppSettings(private val context: Context) {
     private val providerFilterKey = stringPreferencesKey("provider_filter")
     private val familyFilterKey = booleanPreferencesKey("family_filter")
     private val dnsTuneKey = booleanPreferencesKey("dns_tune_per_video")
+    private val proxyMode = stringPreferencesKey("proxy_mode") // off|socks5|http
+    private val proxyHost = stringPreferencesKey("proxy_host")
+    private val proxyPort = stringPreferencesKey("proxy_port")
+    private val warpConfigKey = stringPreferencesKey("warp_config")
+    private val warpAutoKey = booleanPreferencesKey("warp_auto")
 
     val useExternalPlayer: Flow<Boolean> =
         context.settingsStore.data.map { it[useExternal] ?: false }
@@ -42,6 +47,29 @@ class AppSettings(private val context: Context) {
 
     val doh: Flow<Pair<String, String>> =
         context.settingsStore.data.map { (it[dohMode] ?: "off") to (it[dohUrl].orEmpty()) }
+
+    /**
+     * Local proxy exposed by a WARP/VPN client running on this device (for
+     * example usque-app's SOCKS5/HTTP proxy). Routing this app through WARP
+     * changes its exit IP, which is also the only client-side way to reset
+     * Pixeldrain's per-IP free quota.
+     */
+    val proxy: Flow<ProxyPref> =
+        context.settingsStore.data.map {
+            ProxyPref(
+                mode = it[proxyMode] ?: "off",
+                host = it[proxyHost]?.trim().orEmpty().ifBlank { "127.0.0.1" },
+                port = it[proxyPort]?.toIntOrNull() ?: 1080,
+            )
+        }
+
+    /** WireGuard profile for WARP; blank until the user sets it up. */
+    val warpConfig: Flow<String> =
+        context.settingsStore.data.map { it[warpConfigKey].orEmpty() }
+
+    /** Let the player compare WARP against the default path. On by default. */
+    val warpAuto: Flow<Boolean> =
+        context.settingsStore.data.map { it[warpAutoKey] ?: true }
 
     val subtitleStyle: Flow<SubtitleStyle> =
         context.settingsStore.data.map {
@@ -112,6 +140,8 @@ class AppSettings(private val context: Context) {
         context.settingsStore.data.map { it[dnsTuneKey] ?: false }
 
     suspend fun snapshotDoh(): Pair<String, String> = doh.first()
+    suspend fun snapshotProxy(): ProxyPref = proxy.first()
+    suspend fun snapshotWarp(): Pair<Boolean, String> = warpAuto.first() to warpConfig.first()
     suspend fun snapshotKey(): String = tmdbApiKey.first()
     suspend fun snapshotDnsTune(): Boolean = dnsTune.first()
 
@@ -129,6 +159,22 @@ class AppSettings(private val context: Context) {
 
     suspend fun setDoh(mode: String, url: String = "") {
         context.settingsStore.edit { it[dohMode] = mode; it[dohUrl] = url.trim() }
+    }
+
+    suspend fun setProxy(mode: String, host: String, port: Int) {
+        context.settingsStore.edit {
+            it[proxyMode] = mode
+            it[proxyHost] = host.trim()
+            it[proxyPort] = port.toString()
+        }
+    }
+
+    suspend fun setWarpConfig(v: String) {
+        context.settingsStore.edit { it[warpConfigKey] = v.trim() }
+    }
+
+    suspend fun setWarpAuto(v: Boolean) {
+        context.settingsStore.edit { it[warpAutoKey] = v }
     }
 
     suspend fun setDnsTune(v: Boolean) {
@@ -173,3 +219,27 @@ data class SubtitleStyle(
     val color: String = "#FFFFFF",
     val edge: String = "outline", // outline|dropShadow|raised|depressed|none
 )
+
+/**
+ * A local proxy exposed by a WARP/VPN client on this device. The app routes
+ * through it without embedding the tunnel; Android allows one VPN at a time,
+ * and the proxy keeps that tunnel out of this process.
+ */
+data class ProxyPref(
+    val mode: String = "off",
+    val host: String = "127.0.0.1",
+    val port: Int = 1080,
+) {
+    val enabled: Boolean get() = mode != "off" && host.isNotBlank() && port in 1..65535
+
+    /** OkHttp/JVM proxy for [enabled], or null when off. */
+    fun toProxy(): java.net.Proxy? = when {
+        !enabled -> null
+        mode == "http" -> java.net.Proxy(
+            java.net.Proxy.Type.HTTP, java.net.InetSocketAddress(host, port),
+        )
+        else -> java.net.Proxy(
+            java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress(host, port),
+        )
+    }
+}

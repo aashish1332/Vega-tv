@@ -483,7 +483,8 @@ public final class ParallelRangeDataSource implements DataSource {
             // open on one request: no range support, a refusal earlier in the
             // session, or a known size that cannot bound the engine. A URL that
             // needs bounded ranges still runs the chunk engine, in 1 MB pieces.
-            boolean canParallel = state.rangeProven && !state.unsuitable
+            boolean canParallel = !isPixeldrain(dataSpec.uri)
+                    && state.rangeProven && !state.unsuitable
                     && !state.parallelBlocked(System.currentTimeMillis())
                     && limit > 1
                     && state.connectionCap > 1
@@ -512,6 +513,11 @@ public final class ParallelRangeDataSource implements DataSource {
                                 ? String.format(Locale.US, "%.1f GB", totalLength / 1e9)
                                 : "unknown"));
                 setDiagnostics("single - server ignores ranges");
+            } else if (isPixeldrain(dataSpec.uri)) {
+                logDecision(state, "single-pixeldrain", String.format(Locale.US,
+                        "Single: host=%s (Pixeldrain refuses parallel ranges)",
+                        host(dataSpec.uri)));
+                setDiagnostics("single - Pixeldrain");
             } else if (state.parallelRefused) {
                 logDecision(state, "single-refused", String.format(Locale.US,
                         "Single: host=%s total=%.1f GB (parallel requests refused)",
@@ -731,7 +737,7 @@ public final class ParallelRangeDataSource implements DataSource {
      */
     private void probeRanges(UrlState state) {
         DataSpec spec = dataSpec;
-        if (spec == null) {
+        if (spec == null || isPixeldrain(spec.uri)) {
             return;
         }
         DataSource probe = singleFactory.createDataSource();
@@ -1233,6 +1239,15 @@ public final class ParallelRangeDataSource implements DataSource {
     private static String host(Uri uri) {
         String host = uri.getHost();
         return host == null || host.isEmpty() ? "unknown" : host;
+    }
+
+    /**
+     * Pixeldrain answers a single range request fine and refuses several
+     * concurrent ones (403), so it is the one host that must stay on the
+     * single-request path: no parallel probe, no chunk engine.
+     */
+    private static boolean isPixeldrain(Uri uri) {
+        return uri != null && host(uri).contains("pixeldrain.");
     }
 
     private static void logDecision(UrlState state, String key, String message) {

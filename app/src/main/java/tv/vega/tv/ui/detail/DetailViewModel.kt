@@ -165,16 +165,26 @@ class DetailViewModel : ViewModel() {
                 // Play button, which takes the first card) starts on the best
                 // copy the provider offers.
                 val movie = tv.vega.tv.player.isMovieInfo(enriched)
+                // Best rendition first, for shows too: a series commonly lists
+                // the same season once per quality (16 rows of "S01 … 2160p /
+                // 1080p / 720p" for one show) and the provider's own order put
+                // 720p above 4K. Seasons keep their order; entries that share a
+                // season number are ranked by quality, then file size.
+                fun renditionScore(season: tv.vega.tv.data.model.SeasonEntry): Int =
+                    qualityScore(
+                        season.quality?.trim().orEmpty()
+                            .ifBlank { season.title.trim() }
+                            .ifBlank { season.directLinks.firstOrNull()?.title.orEmpty() },
+                    )
                 val ordered = if (movie) {
-                    enriched.linkList.sortedByDescending { season ->
-                        qualityScore(
-                            season.quality?.trim().orEmpty()
-                                .ifBlank { season.title.trim() }
-                                .ifBlank { season.directLinks.firstOrNull()?.title.orEmpty() },
-                        )
-                    }
+                    enriched.linkList.sortedByDescending { renditionScore(it) }
                 } else {
-                    enriched.linkList
+                    enriched.linkList.sortedWith(
+                        compareBy<tv.vega.tv.data.model.SeasonEntry>(
+                            { identityOf(it).number ?: Int.MAX_VALUE },
+                            { -renditionScore(it) },
+                        ),
+                    )
                 }
                 val emptyTitle = if (movie) "Qualities" else "Episodes"
                 // Shape-2 movies name the rendition in `quality`, not `title`.

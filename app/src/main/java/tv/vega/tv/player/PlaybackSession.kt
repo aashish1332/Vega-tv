@@ -87,6 +87,13 @@ object PlaybackSession {
     var preferredStreamKey: String = ""
     /** Updated by the player for the stream actually on screen. */
     var playingStreamKey: String = ""
+    /**
+     * When Pixeldrain last throttled playback in this process. Its free quota
+     * is per IP over a sliding 24 h window; once spent, downloads are throttled
+     * instead of refused, so a stall is the only signal. While recent, the app
+     * stops preferring Pixeldrain for automatic picks.
+     */
+    var pixeldrainThrottledAt: Long = 0L
 
     fun set(
         title: String,
@@ -166,7 +173,7 @@ data class QualityLink(val label: String, val link: String)
 
 /** "S01E02" / "Episode 12" — a title that names an episode, not a rendition. */
 private val EPISODE_TITLE =
-    Regex("""(?i)\b(?:s\d{1,3}\s*[._\- ]?\s*e\d{1,3}|episode\s*\d{1,4}|ep\s*\d{1,4})\b""")
+    Regex("""(?i)\b(?:s\d{1,3}\s*[._\- ]?\s*e\d{1,3}|episode[\s._\-]*\d{1,4}|ep[\s._\-]*\d{1,4})\b""")
 
 /** A label that names a rendition (a resolution or a file size). */
 private fun namesRendition(label: String): Boolean =
@@ -232,6 +239,10 @@ fun isMovieInfo(info: VegaInfo?): Boolean {
  */
 fun qualityLinksOf(info: VegaInfo?): List<QualityLink> {
     if (info == null) return emptyList()
+    // A show's link list is episodes, never renditions of one title. Without
+    // this guard a series whose episode cards were named "Episode-01 4.08 GB"
+    // (no SxxEyy) had every episode listed in the player's Quality tab.
+    if (info.type.isNotBlank() && !info.type.equals("movie", true)) return emptyList()
     val list = info.linkList
     if (list.isEmpty()) return emptyList()
     val explicitMovie = info.type.equals("movie", true)

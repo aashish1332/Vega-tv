@@ -78,6 +78,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.C
@@ -86,6 +88,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -107,6 +110,7 @@ import androidx.tv.material3.IconButtonDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -118,6 +122,7 @@ import tv.vega.tv.data.diag.DiagLog
 import tv.vega.tv.data.history.WatchEntry
 import tv.vega.tv.data.net.NetClients
 import tv.vega.tv.data.net.VideoDnsTuner
+import tv.vega.tv.data.warp.WarpSession
 import tv.vega.tv.data.model.VegaStream
 import tv.vega.tv.data.model.SkipInterval
 import tv.vega.tv.data.model.identityKey
@@ -297,6 +302,10 @@ fun PlayerScreen(
         .collectAsStateWithLifecycle(initialValue = "hi")
     val dnsTune by ServiceLocator.settings.dnsTune
         .collectAsStateWithLifecycle(initialValue = false)
+    val warpIni by ServiceLocator.settings.warpConfig
+        .collectAsStateWithLifecycle(initialValue = "")
+    val warpAuto by ServiceLocator.settings.warpAuto
+        .collectAsStateWithLifecycle(initialValue = true)
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
@@ -481,6 +490,42 @@ fun PlayerScreen(
     // Per-video resolver measurement: once playback is running, the host is
     // scored through each DNS candidate and the fastest is pinned for it.
     val dnsTuner = remember { VideoDnsTuner(sharedHttp, NetClients.adaptiveDns) }
+    // Isolated pool: a socket opened for the "default" probe must never be
+    // reused for the "through WARP" probe, or both numbers measure one path.
+    val probeClient = remember {
+        sharedHttp.newBuilder()
+            .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
+            .build()
+    }
+
+    /** KB/s over one bounded read of [link] on the current network path. */
+    suspend fun probePath(link: String): Double = withContext(Dispatchers.IO) {
+        val factory = tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(probeClient))
+        val source = factory.createDataSource()
+        try {
+            source.open(
+                DataSpec(Uri.parse(link)).buildUpon()
+                    .setPosition(0)
+                    .setLength(WARP_PROBE_BYTES)
+                    .build(),
+            )
+            val buffer = ByteArray(32 * 1024)
+            var total = 0L
+            val start = System.nanoTime()
+            while (total < WARP_PROBE_BYTES) {
+                val read = source.read(buffer, 0, buffer.size)
+                if (read <= 0) break
+                total += read
+                if ((System.nanoTime() - start) / 1_000_000 > WARP_PROBE_MAX_MS) break
+            }
+            val ms = (System.nanoTime() - start) / 1_000_000.0
+            if (ms <= 0.0) 0.0 else total / ms
+        } catch (_: Throwable) {
+            0.0
+        } finally {
+            runCatching { source.close() }
+        }
+    }
     // A progressive video starts on one proven request and is handed to
     // ordered 1->8 MB chunks only after a second range request has also
     // delivered. Chunks normally use separate HTTP/1.1 sockets; when the
@@ -584,6 +629,12 @@ fun PlayerScreen(
             // visibility effect is a second safety net if this screen is
             // removed by a route rebuild.
             PlaybackSession.playbackRequested = false
+            // The per-video resolver pin is player-scoped: drop it (and its
+            // cached answers) on exit so the rest of the app resolves through
+            // the configured default again. The TV's own DNS is never touched.
+            NetClients.adaptiveDns.clear()
+            // The VPN is player-scoped: leaving the player always drops it.
+            WarpSession.stop()
         }
     }
     // Swap provider-authorized headers per stream.
@@ -1247,8 +1298,13 @@ fun PlayerScreen(
             if (pos > 0) PlaybackSession.resumePositionMs = pos
             playError = null
             rawPlayError = null
-            failedLinks = emptySet()
-            autoFailoverAllowed = false
+            // Keep the dead links: the reload resolves fresh URLs and the
+            // identity that just refused must not win the new pick, but a
+            // hard HTTP refusal is a dead link, not a slow server, so
+            // failover stays eligible if the retry fails too.
+            failedLinks = failed
+            PlaybackSession.preferredStreamKey = ""
+            autoFailoverAllowed = true
             failoverLabel = "Refreshing stream…"
             vm.load()
             touch()
@@ -1336,6 +1392,13 @@ fun PlayerScreen(
         }
     }
 
+    // One WARP comparison per player session: the decision holds across
+    // episodes and server switches until the player closes.
+    var warpChecked by remember { mutableStateOf(false) }
+    var warpStatus by remember { mutableStateOf<String?>(null) }
+    val vpnConsent = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { }
     // Rebuild key bumps when external subs are added (position kept).
     var subsRev by remember(sel?.link) { mutableStateOf(PlaybackSession.subsRevision) }
     // Two provider servers can legally expose the same URL with
@@ -1354,6 +1417,34 @@ fun PlayerScreen(
             showUI = true
             touch()
             return@LaunchedEffect
+        }
+        // Compare the default path with WARP once per session, and keep the
+        // tunnel only when it actually delivers more. Each probe is a bounded
+        // read of the same stream on an isolated connection pool.
+        if (warpAuto && warpIni.isNotBlank() && !warpChecked) {
+            warpChecked = true
+            dataSourceWith(cur.headers)
+            warpStatus = "Checking connection…"
+            val direct = probePath(cur.link)
+            val consent = WarpSession.consentIntent(ctx)
+            val warp = if (consent != null) {
+                vpnConsent.launch(consent)
+                warpStatus = "Approve the VPN dialog once"
+                -1.0
+            } else {
+                val started = withContext(Dispatchers.IO) {
+                    runCatching { WarpSession.start(ctx, warpIni) }.isSuccess
+                }
+                if (started) probePath(cur.link) else -1.0
+            }
+            if (warp >= 0.0 && (warp > direct * 1.3 || (direct <= 0.0 && warp > 0.0))) {
+                warpStatus = "WARP is faster"
+            } else {
+                withContext(Dispatchers.IO) { WarpSession.stop() }
+                warpStatus = if (warp < 0.0) null else "Default is faster"
+            }
+            kotlinx.coroutines.delay(800)
+            warpStatus = null
         }
         runCatching {
             dataSourceWith(cur.headers)
@@ -1421,6 +1512,29 @@ fun PlayerScreen(
     // per link, and an unkeyed derived state would keep observing the dead
     // state object after a server switch.
     val bufferingSlow by remember(sel?.link) { derivedStateOf { bufferingFor > 6 } }
+
+    // Pixeldrain throttles once its free per-IP quota is spent, and a throttled
+    // stream stalls instead of erroring, so the HTTP-error failover never fires.
+    // A slow stall on Pixeldrain is that quota talking: remember it (the next
+    // resolve stops preferring Pixeldrain) and move to the best other mirror,
+    // keeping the position.
+    LaunchedEffect(bufferingSlow, sel?.link) {
+        if (!bufferingSlow) return@LaunchedEffect
+        val cur = sel ?: return@LaunchedEffect
+        if (!isPixeldrain(cur)) return@LaunchedEffect
+        PlaybackSession.pixeldrainThrottledAt = System.currentTimeMillis()
+        val next = streams.indices.firstOrNull { i ->
+            val c = streams[i]
+            i != vm.selectedIndex && c.link.isNotBlank() &&
+                !isPixeldrain(c) && c.drmUnsupportedReason() == null
+        } ?: return@LaunchedEffect
+        val pos = player.currentPosition
+        if (pos > 0) PlaybackSession.resumePositionMs = pos
+        playError = null
+        rawPlayError = null
+        failoverLabel = "Pixeldrain is throttled — switching server…"
+        vm.selectFailover(next)
+    }
     // Do not reveal the chrome when a buffer crosses the slow-server
     // threshold: it used to pop up just as the stall ended (the tick
     // that noticed 6s often lands after READY), covering the resumed
@@ -1483,6 +1597,7 @@ fun PlayerScreen(
         skips = skips,
         isBuffering = stalledSince != 0L,
         bufferingSlow = bufferingSlow,
+        warpStatus = warpStatus,
         isPlaying = isPlayingNow,
         speed = speedNow,
         statsOpen = statsOpen,
@@ -1679,6 +1794,8 @@ private fun PlayerChrome(
     skips: List<Skip>,
     isBuffering: Boolean,
     bufferingSlow: Boolean,
+    /** Non-null while the session compares the default path with WARP. */
+    warpStatus: String?,
     isPlaying: Boolean,
     speed: Float,
     statsOpen: Boolean,
@@ -1857,13 +1974,20 @@ private fun PlayerChrome(
         // Buffering: a spinner is only honest for the first seconds; after that
         // the honest label is the stall, because a TV that buffers for a minute
         // while showing a spinner looks identical to one that is working.
-        if (isBuffering && switching == null) {
+        if ((isBuffering || warpStatus != null) && switching == null) {
             Column(
                 Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 VegaSpinner()
-                if (bufferingSlow) {
+                if (warpStatus != null) {
+                    Text(
+                        warpStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xCCFFFFFF),
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                } else if (bufferingSlow) {
                     // Keep the choice visible even after the chrome auto-hides:
                     // a stalled server must never look like an idle spinner.
                     Text(
@@ -3187,6 +3311,10 @@ private fun resizeLabel(mode: Int): String = when (mode) {
     androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
     else -> "Fit"
 }
+
+/** Bounded read used to compare network paths before playback. */
+private const val WARP_PROBE_BYTES = 512 * 1024L
+private const val WARP_PROBE_MAX_MS = 6000L
 
 private fun streamLabel(sel: VegaStream) = buildString {
     append(sel.server.ifBlank { "Server" })
