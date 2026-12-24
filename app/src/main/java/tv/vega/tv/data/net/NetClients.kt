@@ -1,24 +1,47 @@
 package tv.vega.tv.data.net
 
 import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.dnsoverhttps.DnsOverHttps
 import tv.vega.tv.data.settings.AppSettings
 import tv.vega.tv.data.settings.ProxyPref
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 
+/** Whether the configured external SOCKS5/HTTP proxy is actually usable. */
+enum class ProxyStatus { OFF, ACTIVE, UNREACHABLE }
+
 /**
- * Shared HTTP stack honoring the DoH and WARP-proxy settings (mirrors web
- * DnsPreference for DNS-over-HTTPS; WARP itself is a device VPN binary and is
- * not embedded - the app can route through a local WARP client's proxy).
+ * Decide whether [pref] should be applied to the HTTP stack. A proxy that
+ * nothing is listening on would make every request fail with ECONNREFUSED,
+ * so an unreachable one is ignored (direct networking keeps working) and the
+ * caller can tell the user in Settings.
+ */
+fun checkProxy(pref: ProxyPref, reachable: (String, Int) -> Boolean): ProxyStatus = when {
+    !pref.enabled -> ProxyStatus.OFF
+    reachable(pref.host, pref.port) -> ProxyStatus.ACTIVE
+    else -> ProxyStatus.UNREACHABLE
+}
+
+/**
+ * Shared HTTP stack honoring the DoH and external-proxy settings (mirrors web
+ * DnsPreference for DNS-over-HTTPS; the in-app WARP tunnel is a VpnService in
+ * [tv.vega.tv.data.warp.WarpSession], not a local proxy).
  *
  * Every client built here shares [adaptiveDns], so a resolver that measured
  * fastest for one video host ([VideoDnsTuner]) applies to the single request
  * and the chunk sockets alike, without rebuilding any client.
  */
 object NetClients {
+    private const val TAG = "VegaNet"
+    private const val PROXY_PROBE_TIMEOUT_MS = 350
+
     /**
      * Per-host resolver, pinned only after a real measurement.
      *
@@ -28,17 +51,27 @@ object NetClients {
      */
     val adaptiveDns = AdaptiveDns()
 
+    /** Outcome of the last [refresh] for the saved external proxy. */
+    @Volatile
+    var proxyState: ProxyStatus = ProxyStatus.OFF
+        private set
+
     @Volatile
     var http: OkHttpClient = build(null)
 
-    fun build(doh: Pair<String, String>?, proxy: ProxyPref = ProxyPref()): OkHttpClient {
+    fun build(
+        doh: Pair<String, String>?,
+        proxy: ProxyPref = ProxyPref(),
+        useProxy: Boolean = true,
+    ): OkHttpClient {
         val b = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
-        // A WARP/VPN client on the TV exposes a local proxy; routing through it
-        // changes this app's exit IP (and so Pixeldrain's per-IP quota) without
-        // embedding the tunnel. The player's clients derive from this one.
-        proxy.toProxy()?.let { b.proxy(it) }
+        // An external WARP/VPN client on the TV can expose a local proxy;
+        // routing through it changes this app's exit IP without embedding a
+        // second tunnel. Only applied when [refresh] confirmed it is listening:
+        // a stale 127.0.0.1:1080 setting otherwise breaks every request.
+        if (useProxy) proxy.toProxy()?.let { b.proxy(it) }
         val url = when (doh?.first ?: "off") {
             "cloudflare" -> "https://cloudflare-dns.com/dns-query"
             "google" -> "https://dns.google/dns-query"
@@ -58,12 +91,27 @@ object NetClients {
         return b.build()
     }
 
+    private fun tcpReachable(host: String, port: Int): Boolean = runCatching {
+        Socket().use { s ->
+            s.connect(InetSocketAddress(host, port), PROXY_PROBE_TIMEOUT_MS)
+            true
+        }
+    }.getOrDefault(false)
+
     suspend fun refresh(context: Context) {
         runCatching {
             val settings = AppSettings(context.applicationContext)
             // A changed resolver setting makes measured pins stale.
             adaptiveDns.clear()
-            http = build(settings.snapshotDoh(), settings.snapshotProxy())
+            val pref = settings.snapshotProxy()
+            val state = withContext(Dispatchers.IO) {
+                checkProxy(pref) { host, port -> tcpReachable(host, port) }
+            }
+            proxyState = state
+            if (pref.enabled) {
+                Log.i(TAG, "proxy ${pref.mode} ${pref.host}:${pref.port} -> $state")
+            }
+            http = build(settings.snapshotDoh(), pref, useProxy = state == ProxyStatus.ACTIVE)
         }
     }
 }

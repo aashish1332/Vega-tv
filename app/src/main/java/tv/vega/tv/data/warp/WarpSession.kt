@@ -52,7 +52,7 @@ object WarpSession {
         val config = Config.parse(BufferedReader(StringReader(ini)))
         go.setState(tunnel, Tunnel.State.UP, config)
         isUp = true
-        Log.i(TAG, "WARP up")
+        Log.i(TAG, "WARP up (backend=${go.javaClass.simpleName})")
     }
 
     /** Tears the tunnel down; safe to call when it is already down. */

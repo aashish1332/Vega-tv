@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +44,7 @@ import kotlinx.coroutines.withContext
 import tv.vega.tv.data.ServiceLocator
 import tv.vega.tv.data.diag.DiagLog
 import tv.vega.tv.data.net.NetClients
+import tv.vega.tv.data.net.ProxyStatus
 import tv.vega.tv.data.settings.ProxyPref
 import tv.vega.tv.data.settings.SubtitleStyle
 import tv.vega.tv.data.warp.WarpApi
@@ -92,6 +94,13 @@ fun SettingsScreen(onBack: () -> Unit) {
     var dohUrlEdit by remember(doh) { mutableStateOf(doh.second) }
     var proxyHostEdit by remember(proxy) { mutableStateOf(proxy.host) }
     var proxyPortEdit by remember(proxy) { mutableStateOf(proxy.port.toString()) }
+    var proxyState by remember { mutableStateOf(NetClients.proxyState) }
+    // Probe the saved proxy once per visit so a stale setting is visibly
+    // reported (and ignored) without waiting for a player session.
+    LaunchedEffect(Unit) {
+        NetClients.refresh(ctx)
+        proxyState = NetClients.proxyState
+    }
     var status by remember { mutableStateOf<String?>(null) }
     var updateInfo by remember { mutableStateOf<String?>(null) }
     var pendingRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -334,15 +343,43 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
         }
         item(key = "net-warp") {
-            Text("WARP / VPN proxy", style = MaterialTheme.typography.titleMedium)
+            Text("External proxy (optional)", style = MaterialTheme.typography.titleMedium)
             Text(
-                "WARP cannot run inside this app, and Android allows one VPN at a time. " +
-                    "Run a WARP client on the TV (usque-app supports Android TV) and either " +
-                    "enable its system VPN or point this at its local proxy. A WARP exit IP " +
-                    "also resets Pixeldrain's per-IP download quota.",
+                "Only for a SOCKS5/HTTP proxy another app exposes on this TV " +
+                    "(for example a separate WARP client). An unreachable proxy is " +
+                    "ignored automatically, so the app keeps using direct networking.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (proxy.mode != "off") {
+                val stateText = when (proxyState) {
+                    ProxyStatus.ACTIVE -> "Proxy reachable. In use for app requests."
+                    ProxyStatus.UNREACHABLE -> "Proxy unreachable. Ignored, using direct network."
+                    ProxyStatus.OFF -> "Proxy off."
+                }
+                Text(
+                    stateText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (proxyState == ProxyStatus.UNREACHABLE) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                if (proxyState == ProxyStatus.UNREACHABLE) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                ServiceLocator.settings.setProxy(
+                                    "off", proxyHostEdit, proxyPortEdit.toIntOrNull() ?: 1080,
+                                )
+                                NetClients.refresh(ctx)
+                                proxyState = NetClients.proxyState
+                                status = "Proxy off ✓"
+                            }
+                        },
+                        modifier = Modifier.padding(top = 4.dp),
+                    ) { Text("Turn off proxy") }
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
                 listOf("off" to "Off", "socks5" to "SOCKS5", "http" to "HTTP").forEach { (v, l) ->
                     Button(onClick = {
@@ -351,7 +388,12 @@ fun SettingsScreen(onBack: () -> Unit) {
                                 v, proxyHostEdit, proxyPortEdit.toIntOrNull() ?: 1080,
                             )
                             NetClients.refresh(ctx)
-                            status = if (v == "off") "Proxy off ✓" else "Proxy set ✓"
+                            proxyState = NetClients.proxyState
+                            status = when {
+                                v == "off" -> "Proxy off ✓"
+                                proxyState == ProxyStatus.UNREACHABLE -> "Proxy unreachable — ignored"
+                                else -> "Proxy set ✓"
+                            }
                         }
                     }) { Text((if (proxy.mode == v) "✓ " else "") + l) }
                 }
@@ -378,18 +420,19 @@ fun SettingsScreen(onBack: () -> Unit) {
                                 proxy.mode, proxyHostEdit, proxyPortEdit.toIntOrNull() ?: 1080,
                             )
                             NetClients.refresh(ctx)
-                            status = "Proxy saved ✓"
+                            proxyState = NetClients.proxyState
+                            status = if (proxyState == ProxyStatus.UNREACHABLE) "Proxy unreachable — ignored" else "Proxy saved ✓"
                         }
                     }) { Text("Save") }
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Text("WARP tunnel (player)", style = MaterialTheme.typography.titleMedium)
+            Text("In-app WARP tunnel (player)", style = MaterialTheme.typography.titleMedium)
             Text(
                 if (warpConfig.isBlank()) {
-                    "Not set up. Registering creates a free WARP device; the player then tests it against the default path and keeps it only when it is faster."
+                    "Built into this app (WireGuard VPN), no extra app needed. Registering creates a free WARP device; the player compares WARP with the default path each session and keeps whichever is faster. Only this app's traffic uses it."
                 } else {
-                    "Configured. The player tests it each session and drops it when it is slower."
+                    "Configured. The player starts it for this app only, compares it with the default path each session, and drops it when slower. Nothing else on the TV is routed."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -543,8 +586,14 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Text("Diagnostics", style = MaterialTheme.typography.titleSmall)
                 val lastPlayback = remember(diagRev) { DiagLog.read(ctx, DiagLog.LAST_PLAYBACK) }
                 val lastCrash = remember(diagRev) { DiagLog.read(ctx, DiagLog.LAST_CRASH) }
+                val lastWarp = remember(diagRev) { DiagLog.read(ctx, DiagLog.LAST_WARP) }
                 Text(
                     "Last playback:\n${lastPlayback ?: "—"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "Last WARP session:\n${lastWarp ?: "—"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -556,6 +605,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Button(onClick = {
                     DiagLog.clear(ctx, DiagLog.LAST_CRASH)
                     DiagLog.clear(ctx, DiagLog.LAST_PLAYBACK)
+                    DiagLog.clear(ctx, DiagLog.LAST_WARP)
                     diagRev++
                 }) { Text("Clear diagnostics") }
             }

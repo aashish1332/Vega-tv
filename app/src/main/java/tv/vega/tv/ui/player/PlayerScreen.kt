@@ -2,6 +2,7 @@
 
 package tv.vega.tv.ui.player
 
+import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
@@ -109,12 +110,14 @@ import androidx.tv.material3.IconButton
 import androidx.tv.material3.IconButtonDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.isActive
 import kotlin.math.abs
 import tv.vega.tv.data.ServiceLocator
@@ -123,6 +126,8 @@ import tv.vega.tv.data.history.WatchEntry
 import tv.vega.tv.data.net.NetClients
 import tv.vega.tv.data.net.VideoDnsTuner
 import tv.vega.tv.data.warp.WarpSession
+import tv.vega.tv.data.warp.fetchExitTrace
+import tv.vega.tv.data.warp.shouldKeepWarp
 import tv.vega.tv.data.model.VegaStream
 import tv.vega.tv.data.model.SkipInterval
 import tv.vega.tv.data.model.identityKey
@@ -1396,9 +1401,12 @@ fun PlayerScreen(
     // episodes and server switches until the player closes.
     var warpChecked by remember { mutableStateOf(false) }
     var warpStatus by remember { mutableStateOf<String?>(null) }
+    var vpnResult by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
     val vpnConsent = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
-    ) { }
+    ) { result ->
+        vpnResult?.complete(result.resultCode == Activity.RESULT_OK)
+    }
     // Rebuild key bumps when external subs are added (position kept).
     var subsRev by remember(sel?.link) { mutableStateOf(PlaybackSession.subsRevision) }
     // Two provider servers can legally expose the same URL with
@@ -1427,22 +1435,60 @@ fun PlayerScreen(
             warpStatus = "Checking connection…"
             val direct = probePath(cur.link)
             val consent = WarpSession.consentIntent(ctx)
-            val warp = if (consent != null) {
-                vpnConsent.launch(consent)
-                warpStatus = "Approve the VPN dialog once"
-                -1.0
+            val approved = if (consent == null) {
+                true
             } else {
-                val started = withContext(Dispatchers.IO) {
-                    runCatching { WarpSession.start(ctx, warpIni) }.isSuccess
-                }
-                if (started) probePath(cur.link) else -1.0
+                warpStatus = "Approve the VPN dialog once"
+                val deferred = CompletableDeferred<Boolean>()
+                vpnResult = deferred
+                vpnConsent.launch(consent)
+                val ok = withTimeoutOrNull(180_000) { deferred.await() } ?: false
+                vpnResult = null
+                ok
             }
-            if (warp >= 0.0 && (warp > direct * 1.3 || (direct <= 0.0 && warp > 0.0))) {
+            var warp = -1.0
+            var failure: String? = null
+            var trace: String? = null
+            if (approved) {
+                warpStatus = "Starting WARP…"
+                failure = withContext(Dispatchers.IO) {
+                    runCatching { WarpSession.start(ctx, warpIni) }
+                        .exceptionOrNull()
+                        ?.let { "${it.javaClass.simpleName}: ${it.message}" }
+                }
+                if (failure == null && WarpSession.isUp) {
+                    trace = withContext(Dispatchers.IO) { fetchExitTrace() }
+                    warp = probePath(cur.link)
+                } else if (failure == null) {
+                    failure = "tunnel did not come up"
+                }
+            }
+            val keep = warp >= 0.0 && shouldKeepWarp(direct, warp)
+            if (keep) {
                 warpStatus = "WARP is faster"
             } else {
                 withContext(Dispatchers.IO) { WarpSession.stop() }
-                warpStatus = if (warp < 0.0) null else "Default is faster"
+                warpStatus = when {
+                    !approved -> "VPN not approved — using direct"
+                    failure != null -> "WARP failed — using direct"
+                    warp < 0.0 -> null
+                    else -> "Default is faster"
+                }
             }
+            val decision = when {
+                keep -> "warp"
+                !approved -> "direct (consent denied)"
+                failure != null -> "direct (start failed)"
+                else -> "direct"
+            }
+            val summary = "consent=${if (consent == null) "not-needed" else if (approved) "approved" else "denied"}\n" +
+                "direct=${"%.1f".format(direct)} KB/s\n" +
+                "warp=${if (warp < 0.0) "n/a" else "%.1f".format(warp) + " KB/s"}\n" +
+                "exit=${trace ?: "n/a"}\n" +
+                "decision=$decision" +
+                (failure?.let { "\nerror=$it" } ?: "")
+            Log.i("VegaWarp", summary.replace("\n", " | "))
+            withContext(Dispatchers.IO) { DiagLog.noteWarp(ctx, summary) }
             kotlinx.coroutines.delay(800)
             warpStatus = null
         }

@@ -19,6 +19,7 @@ import java.util.Locale
 object DiagLog {
     const val LAST_CRASH = "diag_last_crash.txt"
     const val LAST_PLAYBACK = "diag_last_playback.txt"
+    const val LAST_WARP = "diag_last_warp.txt"
 
     private const val MAX_CHARS = 2_000
 
@@ -43,6 +44,11 @@ object DiagLog {
     /** Written at decoder/format changes, so a rebooted box still has a clue. */
     fun notePlayback(ctx: Context, text: String) {
         runCatching { file(ctx, LAST_PLAYBACK).writeText("${stamp.format(Date())}\n$text") }
+    }
+
+    /** Written once per player WARP comparison so Settings can show the outcome. */
+    fun noteWarp(ctx: Context, text: String) {
+        runCatching { file(ctx, LAST_WARP).writeText("${stamp.format(Date())}\n$text") }
     }
 
     fun read(ctx: Context, name: String): String? =
