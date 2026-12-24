@@ -46,4 +46,11 @@ class WarpDecisionTest {
     @Test fun traceMissingWarpAndLocUsesQuestionMarks() {
         assertEquals("ip=198.51.100.1 warp=? loc=?", parseCloudflareTrace("ip=198.51.100.1\n"))
     }
+
+    @Test fun onlyExplicitWarpOffCountsAsBypass() {
+        assertTrue(traceSaysWarpOff("ip=203.0.113.7 warp=off loc=IN"))
+        assertFalse(traceSaysWarpOff("ip=203.0.113.7 warp=on loc=IN"))
+        assertFalse(traceSaysWarpOff("ip=203.0.113.7 warp=? loc=IN"))
+        assertFalse(traceSaysWarpOff(null))
+    }
 }

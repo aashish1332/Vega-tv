@@ -25,11 +25,22 @@ fun parseCloudflareTrace(body: String): String? {
 }
 
 /**
+ * True when Cloudflare explicitly says the request did not leave through
+ * WARP. A missing trace (null) is not evidence either way and returns false.
+ */
+fun traceSaysWarpOff(trace: String?): Boolean =
+    trace != null && trace.split(' ').any { it == "warp=off" }
+
+/**
  * Fresh client with no explicit proxy and no pooled connections, so the trace
  * leaves through whatever tunnel the OS routes this app over (i.e. WARP while
  * the VpnService is up) instead of reusing a pre-tunnel socket.
+ *
+ * The first WireGuard handshake can take about a second on a fast link and
+ * longer on a TV box, so the timeout is generous: this runs only once per
+ * player session and only after WARP has been started.
  */
-fun fetchExitTrace(timeoutMs: Long = 2_500L): String? {
+fun fetchExitTrace(timeoutMs: Long = 6_000L): String? {
     val client = OkHttpClient.Builder()
         .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
         .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)

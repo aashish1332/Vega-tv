@@ -28,6 +28,10 @@ object WarpSession {
     private class PlayerTunnel : Tunnel {
         override fun getName(): String = TUNNEL_NAME
         override fun onStateChange(newState: Tunnel.State) {
+            // The backend reports a revoked tunnel (another VPN took over, the
+            // service was stopped) through this callback, so mirror it instead
+            // of leaving isUp stuck at true after the tunnel is gone.
+            WarpSession.isUp = newState == Tunnel.State.UP
             Log.i(TAG, "tunnel state $newState")
         }
     }

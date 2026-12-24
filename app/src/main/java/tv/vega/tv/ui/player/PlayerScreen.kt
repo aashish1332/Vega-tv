@@ -127,7 +127,10 @@ import tv.vega.tv.data.net.NetClients
 import tv.vega.tv.data.net.VideoDnsTuner
 import tv.vega.tv.data.warp.WarpSession
 import tv.vega.tv.data.warp.fetchExitTrace
+import tv.vega.tv.data.warp.isHlsUrl
+import tv.vega.tv.data.warp.nextHlsProbeTarget
 import tv.vega.tv.data.warp.shouldKeepWarp
+import tv.vega.tv.data.warp.traceSaysWarpOff
 import tv.vega.tv.data.model.VegaStream
 import tv.vega.tv.data.model.SkipInterval
 import tv.vega.tv.data.model.identityKey
@@ -503,17 +506,9 @@ fun PlayerScreen(
             .build()
     }
 
-    /** KB/s over one bounded read of [link] on the current network path. */
-    suspend fun probePath(link: String): Double = withContext(Dispatchers.IO) {
-        val factory = tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(probeClient))
-        val source = factory.createDataSource()
-        try {
-            source.open(
-                DataSpec(Uri.parse(link)).buildUpon()
-                    .setPosition(0)
-                    .setLength(WARP_PROBE_BYTES)
-                    .build(),
-            )
+    /** Reads up to [WARP_PROBE_BYTES] from an open source, then closes it. */
+    fun measureSource(source: DataSource): Double {
+        return try {
             val buffer = ByteArray(32 * 1024)
             var total = 0L
             val start = System.nanoTime()
@@ -530,6 +525,58 @@ fun PlayerScreen(
         } finally {
             runCatching { source.close() }
         }
+    }
+
+    /**
+     * KB/s over one bounded read of [link] on the current network path.
+     *
+     * A progressive file is read directly. An HLS URL is only a playlist
+     * (a few KB), so the playlist is followed - master to highest variant to
+     * media playlist - until it names the first media segment, and that
+     * segment's bytes are what gets measured. Measuring the playlist itself
+     * would compare two tiny text fetches instead of video throughput.
+     */
+    suspend fun probePath(link: String): Double = withContext(Dispatchers.IO) {
+        val factory = tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(probeClient))
+        fun bytesFrom(url: String): Double {
+            val source = factory.createDataSource()
+            return try {
+                source.open(
+                    DataSpec(Uri.parse(url)).buildUpon()
+                        .setPosition(0)
+                        .setLength(WARP_PROBE_BYTES)
+                        .build(),
+                )
+                measureSource(source)
+            } catch (_: Throwable) {
+                runCatching { source.close() }
+                0.0
+            }
+        }
+        if (!isHlsUrl(link)) return@withContext bytesFrom(link)
+        var url = link
+        repeat(3) {
+            val playlist = runCatching {
+                val source = factory.createDataSource()
+                try {
+                    source.open(DataSpec(Uri.parse(url)))
+                    val bytes = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8 * 1024)
+                    while (bytes.size() < WARP_PLAYLIST_MAX_BYTES) {
+                        val n = source.read(buf, 0, minOf(buf.size.toLong(), WARP_PLAYLIST_MAX_BYTES - bytes.size()).toInt())
+                        if (n <= 0) break
+                        bytes.write(buf, 0, n)
+                    }
+                    bytes.toByteArray().toString(Charsets.UTF_8)
+                } finally {
+                    runCatching { source.close() }
+                }
+            }.getOrNull() ?: return@withContext 0.0
+            val next = nextHlsProbeTarget(url, playlist) ?: return@withContext 0.0
+            url = next.url
+            if (!next.playlist) return@withContext bytesFrom(url)
+        }
+        0.0
     }
     // A progressive video starts on one proven request and is handed to
     // ordered 1->8 MB chunks only after a second range request has also
@@ -1434,7 +1481,8 @@ fun PlayerScreen(
             dataSourceWith(cur.headers)
             warpStatus = "Checking connection…"
             val direct = probePath(cur.link)
-            val consent = WarpSession.consentIntent(ctx)
+            // VpnService.prepare is a binder call; keep it off the main thread.
+            val consent = withContext(Dispatchers.IO) { WarpSession.consentIntent(ctx) }
             val approved = if (consent == null) {
                 true
             } else {
@@ -1456,14 +1504,25 @@ fun PlayerScreen(
                         .exceptionOrNull()
                         ?.let { "${it.javaClass.simpleName}: ${it.message}" }
                 }
+                var tunnelWasUp = false
                 if (failure == null && WarpSession.isUp) {
+                    tunnelWasUp = true
                     trace = withContext(Dispatchers.IO) { fetchExitTrace() }
+                    // Cloudflare saying warp=off proves the tunnel is not
+                    // carrying this app's traffic even though it reported UP.
+                    if (traceSaysWarpOff(trace)) {
+                        failure = "exit trace still direct (warp=off)"
+                    }
+                }
+                if (failure == null && WarpSession.isUp) {
                     warp = probePath(cur.link)
-                } else if (failure == null) {
-                    failure = "tunnel did not come up"
+                    if (warp <= 0.0) failure = "probe through WARP failed"
+                }
+                if (failure == null && !WarpSession.isUp) {
+                    failure = if (tunnelWasUp) "tunnel went down" else "tunnel did not come up"
                 }
             }
-            val keep = warp >= 0.0 && shouldKeepWarp(direct, warp)
+            val keep = warp > 0.0 && WarpSession.isUp && shouldKeepWarp(direct, warp)
             if (keep) {
                 warpStatus = "WARP is faster"
             } else {
@@ -1478,7 +1537,7 @@ fun PlayerScreen(
             val decision = when {
                 keep -> "warp"
                 !approved -> "direct (consent denied)"
-                failure != null -> "direct (start failed)"
+                failure != null -> "direct (WARP failed)"
                 else -> "direct"
             }
             val summary = "consent=${if (consent == null) "not-needed" else if (approved) "approved" else "denied"}\n" +
@@ -3361,6 +3420,9 @@ private fun resizeLabel(mode: Int): String = when (mode) {
 /** Bounded read used to compare network paths before playback. */
 private const val WARP_PROBE_BYTES = 512 * 1024L
 private const val WARP_PROBE_MAX_MS = 6000L
+// HLS playlists are normally a few KB; cap the read so a mislabelled URL
+// cannot pull a whole film into memory during the probe.
+private const val WARP_PLAYLIST_MAX_BYTES = 512 * 1024L
 
 private fun streamLabel(sel: VegaStream) = buildString {
     append(sel.server.ifBlank { "Server" })
