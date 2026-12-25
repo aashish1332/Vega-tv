@@ -5,15 +5,14 @@ package tv.vega.tv.data.net
 import android.net.Uri
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.dnsoverhttps.DnsOverHttps
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Measures which DNS answer actually delivers one video fastest, then pins it
@@ -40,11 +39,23 @@ class VideoDnsTuner(
     // newKeySet is API 24; minSdk is 21.
     private val running: MutableSet<String> =
         java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-    private val bootstrap: OkHttpClient by lazy { OkHttpClient.Builder().build() }
     // Serialises probe transfers between tune() and measureResolvers(): the
     // two background checks must never open competing connections to the
     // same stream host, and a stream server must only see one probe at a time.
-    private val probeGate = Mutex()
+    // A blocking lock (both callers run on IO threads) lets measureResolvers
+    // stay a plain blocking call instead of needing runBlocking.
+    private val probeLock = ReentrantLock(true)
+    // DoH bootstrap for resolver measurement. Short timeouts: a resolver
+    // that cannot answer DNS quickly is not useful for deciding whether a
+    // video is fast, and must never hold the WARP check hostage.
+    private val bootstrap: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .callTimeout(4, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
 
     private fun doh(url: String): Dns? = runCatching {
         DnsOverHttps.Builder().client(bootstrap).url(url.toHttpUrl()).build()
@@ -73,9 +84,7 @@ class VideoDnsTuner(
                 if (addresses.isEmpty()) continue
                 val key = addresses.mapNotNull { it.hostAddress }.sorted().joinToString(",")
                 val score = scoreByAddresses.getOrPut(key) {
-                    // tune() is blocking and runs on an IO thread, so waiting
-                    // for the gate here cannot stall the main thread.
-                    runBlocking { probeGate.withLock { measure(dns, url, sourceFor) } }
+                    probeLock.withLock { measure(dns, url, sourceFor) }
                 }
                 scores[label] = score
                 if (score <= 0.0 && label != "current") {
@@ -121,28 +130,32 @@ class VideoDnsTuner(
      * Measures the stream's speed through resolver candidates without
      * pinning or side effects. [probe] does the actual transfer with the
      * client it is handed (each client resolves only through one resolver).
-     * Runs one transfer at a time, serialised with [tune] through the same
-     * gate, and stops as soon as a score satisfies [stopWhen] (for example,
-     * one fast resolver already proves WARP is not needed; the candidates
-     * after it are then omitted instead of opening needless connections).
+     * Blocking: call it on an IO thread. Measurement is sequential and
+     * serialised with [tune] through the same probe lock, because stream hosts
+     * (e.g. Pixeldrain) punish concurrent range requests. It stops as soon as
+     * a score satisfies [stopWhen] (one fast resolver already proves WARP is
+     * not needed, so the candidates after it are omitted instead of opening
+     * needless connections), or as soon as [shouldStop] reports that the
+     * caller was cancelled (for example the viewer switched server).
      *
      * @return label -> KB/s in candidate order; 0.0 means that resolver
      *         failed or delivered nothing. Every candidate is reported unless
      *         [stopWhen] ended the run early.
      */
-    suspend fun measureResolvers(
+    fun measureResolvers(
         url: String,
         stopWhen: (Double) -> Boolean = { false },
-        probe: suspend (OkHttpClient) -> Double,
+        shouldStop: () -> Boolean = { false },
+        probe: (OkHttpClient) -> Double,
     ): List<Pair<String, Double>> {
         val host = runCatching { Uri.parse(url).host }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: return emptyList()
         val scores = ArrayList<Pair<String, Double>>()
         val byAddresses = HashMap<String, Double>()
         for ((label, dns) in candidates()) {
-            val addresses = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching { dns.lookup(host) }.getOrNull().orEmpty()
-            }
+            if (shouldStop()) break
+            val addresses = runCatching { dns.lookup(host) }.getOrNull().orEmpty()
+            if (shouldStop()) break
             if (addresses.isEmpty()) {
                 scores.add(label to 0.0)
                 if (stopWhen(0.0)) break
@@ -156,15 +169,18 @@ class VideoDnsTuner(
                 continue
             }
             val client = clientFor(dns)
-            val raw = try {
-                probeGate.withLock { probe(client) }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
+            var measured: Double? = null
+            try {
+                probeLock.withLock {
+                    if (!shouldStop()) measured = probe(client)
+                }
             } catch (_: Throwable) {
-                0.0
+                measured = null
             } finally {
                 client.connectionPool.evictAll()
             }
+            if (shouldStop()) break
+            val raw = measured ?: 0.0
             val score = if (raw.isFinite() && raw > 0.0) raw else 0.0
             byAddresses[key] = score
             scores.add(label to score)
@@ -180,8 +196,9 @@ class VideoDnsTuner(
         base.newBuilder()
             .dns(dns)
             .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
-            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(7, TimeUnit.SECONDS)
             .build()
 
     /** KB/s over one bounded read through [dns], or 0 on any failure. */

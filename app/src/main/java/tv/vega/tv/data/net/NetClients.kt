@@ -80,7 +80,14 @@ object NetClients {
         }
         adaptiveDns.fallback = if (url.startsWith("https://")) {
             runCatching {
-                val bootstrap = OkHttpClient.Builder().build()
+                // A hung DoH server must fail fast instead of stalling
+                // every media request (and WARP's resolver check) behind it.
+                val bootstrap = OkHttpClient.Builder()
+                    .connectTimeout(3, TimeUnit.SECONDS)
+                    .readTimeout(3, TimeUnit.SECONDS)
+                    .callTimeout(4, TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(false)
+                    .build()
                 DnsOverHttps.Builder().client(bootstrap)
                     .url(url.toHttpUrl()).build()
             }.getOrDefault(Dns.SYSTEM)

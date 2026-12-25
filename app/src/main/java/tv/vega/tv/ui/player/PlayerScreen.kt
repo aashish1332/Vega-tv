@@ -64,6 +64,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -127,6 +128,7 @@ import tv.vega.tv.data.diag.DiagLog
 import tv.vega.tv.data.history.WatchEntry
 import tv.vega.tv.data.net.NetClients
 import tv.vega.tv.data.net.VideoDnsTuner
+import tv.vega.tv.data.warp.WARP_PLAYBACK_HEAD_START_MS
 import tv.vega.tv.data.warp.WARP_SLOW_KBPS
 import tv.vega.tv.data.warp.WarpPhase
 import tv.vega.tv.data.warp.WarpSession
@@ -135,10 +137,12 @@ import tv.vega.tv.data.warp.fetchExitTrace
 import tv.vega.tv.data.warp.formatDnsSpeeds
 import tv.vega.tv.data.warp.isHlsUrl
 import tv.vega.tv.data.warp.nextHlsProbeTarget
+import tv.vega.tv.data.warp.shouldHoldFailover
 import tv.vega.tv.data.warp.shouldKeepWarp
 import tv.vega.tv.data.warp.shouldRetryWarpOnStall
 import tv.vega.tv.data.warp.shouldTryWarp
 import tv.vega.tv.data.warp.traceSaysWarpOff
+import tv.vega.tv.data.warp.warpNeedsPlaybackReload
 import kotlinx.coroutines.NonCancellable
 import tv.vega.tv.data.model.VegaStream
 import tv.vega.tv.data.model.SkipInterval
@@ -334,6 +338,32 @@ fun PlayerScreen(
     var resizeMode by remember {
         mutableStateOf(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT)
     }
+    // Live WARP indicator state: shown persistently in the player, never
+    // only while buffering. Needs a config and auto mode to ever connect.
+    val warpConfigured = warpAuto && warpIni.isNotBlank()
+    var warpUi by remember { mutableStateOf<WarpUiState?>(null) }
+    // Bumped to re-assess: WARP failed/denied earlier, or the stream stalled.
+    var warpRetry by remember { mutableIntStateOf(0) }
+    var warpSlowRetried by remember(sel?.link) { mutableStateOf(false) }
+    // Link whose WARP decision is already settled (tunnel, if any, is for it).
+    var warpForLink by remember { mutableStateOf<String?>(null) }
+    // Link whose VPN consent dialog is currently open: playback must not sit
+    // frozen behind a user-paced dialog, so it starts direct meanwhile.
+    var warpConsentFor by remember { mutableStateOf<String?>(null) }
+    // What the last successful prepare actually used. WARP can be decided
+    // after playback already started direct, in which case the media must be
+    // re-prepared through the tunnel (and back to direct if WARP is dropped).
+    var preparedLink by remember { mutableStateOf<String?>(null) }
+    var preparedWithWarp by remember { mutableStateOf(false) }
+    // Bumped when a settled verdict makes the current prepare stale.
+    var warpReloadRev by remember { mutableIntStateOf(0) }
+    // [warpReloadRev] the last successful prepare started at.
+    var preparedRev by remember { mutableIntStateOf(0) }
+    // Stall duration for the current prepare. Kept here because re-preparing
+    // on another path (e.g. direct -> WARP) resets it together with
+    // preparedWithWarp, so failover never acts on the previous path's stall.
+    var bufferingFor by remember(sel?.link) { mutableLongStateOf(0L) }
+    val bufferingSlow by remember(sel?.link) { derivedStateOf { bufferingFor > 6 } }
     var playError by remember { mutableStateOf<String?>(null) }
     var rawPlayError by remember { mutableStateOf<String?>(null) }
     // The Media3 code behind the last raw error, for the one automatic
@@ -512,6 +542,12 @@ fun PlayerScreen(
     val probeClient = remember {
         sharedHttp.newBuilder()
             .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
+            // One bounded transfer per WARP verdict: a stalled tunnel must
+            // answer "not kept" quickly instead of holding the check open for
+            // the player's full media timeouts.
+            .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
             .build()
     }
     // Drop idle sockets whenever the network path changes: connections pooled
@@ -526,16 +562,17 @@ fun PlayerScreen(
     }
 
     /** Reads up to [WARP_PROBE_BYTES] from an open source, then closes it. */
-    fun measureSource(source: DataSource): Double {
+    fun measureSource(source: DataSource, maxMs: Long = WARP_PROBE_MAX_MS): Double {
         return try {
             val buffer = ByteArray(32 * 1024)
             var total = 0L
             val start = System.nanoTime()
+            val deadline = start + maxMs.coerceAtLeast(1L) * 1_000_000L
             while (total < WARP_PROBE_BYTES) {
+                if (System.nanoTime() > deadline) break
                 val read = source.read(buffer, 0, buffer.size)
                 if (read <= 0) break
                 total += read
-                if ((System.nanoTime() - start) / 1_000_000 > WARP_PROBE_MAX_MS) break
             }
             val ms = (System.nanoTime() - start) / 1_000_000.0
             if (ms <= 0.0) 0.0 else total / ms
@@ -555,9 +592,19 @@ fun PlayerScreen(
      * segment's bytes are what gets measured. Measuring the playlist itself
      * would compare two tiny text fetches instead of video throughput.
      */
-    suspend fun probePath(link: String, client: okhttp3.OkHttpClient = probeClient): Double = withContext(Dispatchers.IO) {
+    fun probePath(
+        link: String,
+        client: okhttp3.OkHttpClient = probeClient,
+        maxMs: Long = WARP_PROBE_MAX_MS,
+    ): Double {
         val factory = tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(client))
+        val started = System.nanoTime()
+        fun remainingMs(): Long =
+            ((started + maxMs.coerceAtLeast(1L) * 1_000_000L - System.nanoTime()) / 1_000_000L)
+                .coerceAtLeast(0L)
         fun bytesFrom(url: String): Double {
+            val left = remainingMs()
+            if (left <= 0L) return 0.0
             val source = factory.createDataSource()
             return try {
                 source.open(
@@ -566,22 +613,23 @@ fun PlayerScreen(
                         .setLength(WARP_PROBE_BYTES)
                         .build(),
                 )
-                measureSource(source)
+                measureSource(source, left)
             } catch (_: Throwable) {
                 runCatching { source.close() }
                 0.0
             }
         }
-        if (!isHlsUrl(link)) return@withContext bytesFrom(link)
+        if (!isHlsUrl(link)) return bytesFrom(link)
         var url = link
         repeat(3) {
+            if (remainingMs() <= 0L) return 0.0
             val playlist = runCatching {
                 val source = factory.createDataSource()
                 try {
                     source.open(DataSpec(Uri.parse(url)))
                     val bytes = java.io.ByteArrayOutputStream()
                     val buf = ByteArray(8 * 1024)
-                    while (bytes.size() < WARP_PLAYLIST_MAX_BYTES) {
+                    while (bytes.size() < WARP_PLAYLIST_MAX_BYTES && remainingMs() > 0L) {
                         val n = source.read(buf, 0, minOf(buf.size.toLong(), WARP_PLAYLIST_MAX_BYTES - bytes.size()).toInt())
                         if (n <= 0) break
                         bytes.write(buf, 0, n)
@@ -590,12 +638,12 @@ fun PlayerScreen(
                 } finally {
                     runCatching { source.close() }
                 }
-            }.getOrNull() ?: return@withContext 0.0
-            val next = nextHlsProbeTarget(url, playlist) ?: return@withContext 0.0
+            }.getOrNull() ?: return 0.0
+            val next = nextHlsProbeTarget(url, playlist) ?: return 0.0
             url = next.url
-            if (!next.playlist) return@withContext bytesFrom(url)
+            if (!next.playlist) return bytesFrom(url)
         }
-        0.0
+        return 0.0
     }
     // A progressive video starts on one proven request and is handed to
     // ordered 1->8 MB chunks only after a second range request has also
@@ -691,6 +739,21 @@ fun PlayerScreen(
                 // playback removes that source of periodic stalls.
                 p.setWakeMode(C.WAKE_MODE_NETWORK)
             }
+    }
+    fun reloadIfPathChanged(link: String) {
+        val phase = warpUi?.phase ?: return
+        if (warpNeedsPlaybackReload(phase, preparedLink, preparedWithWarp, link)) {
+            Log.i("VegaWarp", "re-preparing on ${if (phase == WarpPhase.CONNECTED) "WARP" else "direct"}")
+            // The new prepare starts from the position just watched; an
+            // errored player is IDLE and would otherwise lose it.
+            val pos = player.currentPosition
+            if (pos > 0 &&
+                player.playbackState == androidx.media3.common.Player.STATE_IDLE
+            ) {
+                PlaybackSession.resumePositionMs = pos
+            }
+            warpReloadRev++
+        }
     }
     DisposableEffect(Unit) {
         PlaybackSession.playerActive = true
@@ -793,9 +856,16 @@ fun PlayerScreen(
                     // resolver; the first frame is already playing meanwhile.
                     val currentLink = player.currentMediaItem
                         ?.localConfiguration?.uri?.toString().orEmpty()
+                    // Never race the WARP check, nor probe through the tunnel,
+                    // for resolver scores: those probes would compete with the
+                    // WARP assessment (and the stream host would see two probes
+                    // at once). Once WARP is settled off, tuning runs normally.
+                    val warpActive = warpConfigured &&
+                        (warpForLink != currentLink || warpUi?.phase == WarpPhase.CONNECTED)
                     if (!dnsTune ||
                         currentLink.isBlank() ||
-                        currentLink.contains(".m3u8", ignoreCase = true)
+                        currentLink.contains(".m3u8", ignoreCase = true) ||
+                        warpActive
                     ) {
                         // No measurement: the parallel probe must not wait.
                         bufferSignals.dnsSettled.set(true)
@@ -1348,9 +1418,28 @@ fun PlayerScreen(
     }
     var failoverLabel by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(rawPlayError, sel?.link) {
+    // Re-evaluate a pending error when the WARP verdict or the path used by
+    // the last prepare changes, without restarting for every phase tweak.
+    val errorPathKey = listOf(
+        warpForLink == sel?.link, warpUi?.phase, preparedLink, preparedWithWarp,
+        preparedRev, warpReloadRev,
+    )
+    LaunchedEffect(rawPlayError, sel?.link, errorPathKey) {
         val reason = rawPlayError ?: return@LaunchedEffect
         val cur = sel ?: return@LaunchedEffect
+        // While WARP is deciding, or after it won but playback has not been
+        // re-prepared through the tunnel, an error belongs to the broken
+        // direct path: never fail over away from the stream WARP is fixing.
+        val holdForWarp = shouldHoldFailover(
+            warpConfigured = warpConfigured,
+            verdictForLink = warpForLink,
+            link = cur.link,
+            phase = warpUi?.phase,
+            preparedForLink = preparedLink,
+            preparedAtRev = preparedRev,
+            reloadRev = warpReloadRev,
+        )
+        if (holdForWarp) return@LaunchedEffect
         // The media id, not `sel`, is what actually failed: an error
         // can arrive in the same frame as a failover recomposition.
         val currentLink = player.currentMediaItem?.mediaId
@@ -1466,15 +1555,6 @@ fun PlayerScreen(
         }
     }
 
-    // Live WARP indicator state: shown persistently in the player, never
-    // only while buffering. Needs a config and auto mode to ever connect.
-    val warpConfigured = warpAuto && warpIni.isNotBlank()
-    var warpUi by remember { mutableStateOf<WarpUiState?>(null) }
-    // Bumped to re-assess: WARP failed/denied earlier, or the stream stalled.
-    var warpRetry by remember { mutableIntStateOf(0) }
-    var warpSlowRetried by remember(sel?.link) { mutableStateOf(false) }
-    // Link whose WARP decision is already settled (tunnel, if any, is for it).
-    var warpForLink by remember { mutableStateOf<String?>(null) }
     var vpnResult by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
     val vpnConsent = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -1486,7 +1566,7 @@ fun PlayerScreen(
     // Two provider servers can legally expose the same URL with
     // different cookies/referer/token headers. Key on headers too, or
     // switching servers appears to do nothing and keeps the old auth.
-    LaunchedEffect(sel?.link, sel?.headers, subsRev, mediaRev) {
+    LaunchedEffect(sel?.link, sel?.headers, subsRev, mediaRev, warpReloadRev) {
         val cur = sel ?: return@LaunchedEffect
         if (cur.link.isBlank()) return@LaunchedEffect
         // Never hand an unplayable DRM configuration to ExoPlayer: a raw
@@ -1500,6 +1580,31 @@ fun PlayerScreen(
             touch()
             return@LaunchedEffect
         }
+        // An already-prepared item for another link (server switch, next
+        // episode) is replaced immediately: the viewer must never watch the
+        // old stream keep playing while WARP decides for the new one. If the
+        // new link needs WARP, its verdict re-prepares it through the tunnel.
+        val replacingOther = preparedLink != null && preparedLink != cur.link
+        if (warpConfigured && !replacingOther) {
+            // A stream that is slow or blocked direct must not be prepared on
+            // the direct path before WARP has had its say: let the assessment
+            // run first, but never wait longer than the bounded head start
+            // (the VPN consent dialog ends it immediately). If the verdict
+            // arrives later, warpReloadRev re-prepares on the chosen path.
+            val decided = withTimeoutOrNull(WARP_PLAYBACK_HEAD_START_MS) {
+                snapshotFlow {
+                    warpForLink == cur.link || warpConsentFor == cur.link
+                }.first { it }
+            }
+            if (decided == null) {
+                Log.i("VegaWarp", "verdict still pending; starting direct meanwhile")
+            }
+        }
+        // This prepare supersedes errors and the stall of any earlier path.
+        rawPlayError = null
+        lastErrorCode = 0
+        stalledSince = 0L
+        bufferingFor = 0L
         runCatching {
             dataSourceWith(cur.headers)
             // The wrapper probes only what the provider declares as Matroska
@@ -1533,8 +1638,15 @@ fun PlayerScreen(
             // The Stats overlay is per media item: a previous film's fallback
             // reason must never be shown against this one.
             tv.vega.tv.player.ParallelRangeDataSource.resetDiagnostics()
+            preparedLink = cur.link
+            preparedWithWarp = WarpSession.isUp
+            preparedRev = warpReloadRev
             player.setMediaItem(item)
             player.prepare()
+            // Fresh slow-buffer clock for the path that is taking over: a
+            // stall on the previous path must not count against this one.
+            stalledSince = System.currentTimeMillis()
+            bufferingFor = 0L
             // The stream is selected: tear down the provider WebView
             // now rather than waiting for the first isPlaying tick, so
             // its JS/network work cannot compete with the first
@@ -1542,40 +1654,53 @@ fun PlayerScreen(
             ServiceLocator.providers.js.suspendForPlayback()
             if (keep > 5000) player.seekTo(keep)
             player.play()
+        }.onFailure {
+            preparedLink = null
+            preparedWithWarp = false
         }
     }
 
     // A stall past the point where the user has watch a spinner of TV
     // static is a slow server, and saying so is the only way they learn
-    // there is another one to try.
-    var bufferingFor by remember(sel?.link) { mutableLongStateOf(0L) }
+    // there is another one to try. The clock restarts whenever playback is
+    // prepared for a new path (initial start, WARP taking over).
     LaunchedEffect(stalledSince, sel?.link) {
-        bufferingFor = if (stalledSince == 0L) 0L
-        else {
-            while (stalledSince != 0L) {
+        val started = stalledSince
+        if (started == 0L) {
+            bufferingFor = 0L
+        } else {
+            bufferingFor = ((System.currentTimeMillis() - started) / 1000).coerceAtLeast(0L)
+            while (stalledSince == started) {
                 delay(1000)
-                bufferingFor = (System.currentTimeMillis() - stalledSince) / 1000
+                bufferingFor = (System.currentTimeMillis() - started) / 1000
             }
-            0L
         }
     }
-    // Only the threshold matters to the UI. Reading the raw seconds at the
-    // chrome call site would recompose the whole player (and its surface
-    // update) once a second for the entire stall; the derived boolean flips
-    // exactly twice. Keyed on the link: `bufferingFor` is itself re-remembered
-    // per link, and an unkeyed derived state would keep observing the dead
-    // state object after a server switch.
-    val bufferingSlow by remember(sel?.link) { derivedStateOf { bufferingFor > 6 } }
 
     // Pixeldrain throttles once its free per-IP quota is spent, and a throttled
     // stream stalls instead of erroring, so the HTTP-error failover never fires.
     // A slow stall on Pixeldrain is that quota talking: remember it (the next
     // resolve stops preferring Pixeldrain) and move to the best other mirror,
     // keeping the position.
-    LaunchedEffect(bufferingSlow, sel?.link) {
+    val pixeldrainWarpHold = shouldHoldFailover(
+        warpConfigured = warpConfigured,
+        verdictForLink = warpForLink,
+        link = sel?.link.orEmpty(),
+        phase = warpUi?.phase,
+        preparedForLink = preparedLink,
+        preparedAtRev = preparedRev,
+        reloadRev = warpReloadRev,
+    )
+    LaunchedEffect(bufferingSlow, sel?.link, pixeldrainWarpHold) {
         if (!bufferingSlow) return@LaunchedEffect
         val cur = sel ?: return@LaunchedEffect
         if (!isPixeldrain(cur)) return@LaunchedEffect
+        // While WARP is still deciding, or after it won but playback has not
+        // been re-prepared through the tunnel yet, a slow first buffer is the
+        // throttled direct path talking. Do not abandon the link WARP exists
+        // to rescue: when the verdict settles (or the tunnel prepare lands)
+        // this key flips and the effect runs again if the stall is still real.
+        if (pixeldrainWarpHold) return@LaunchedEffect
         PlaybackSession.pixeldrainThrottledAt = System.currentTimeMillis()
         val next = streams.indices.firstOrNull { i ->
             val c = streams[i]
@@ -1599,6 +1724,10 @@ fun PlayerScreen(
             }
             warpUi = null
             warpForLink = null
+            warpConsentFor = null
+            // Playback prepared through a tunnel that is now gone must be
+            // rebuilt on the direct path.
+            if (preparedWithWarp) warpReloadRev++
         }
     }
 
@@ -1619,19 +1748,25 @@ fun PlayerScreen(
     }
 
     // WARP is a fallback for one situation only: no DNS resolver measured a
-    // fast direct path. Playback never waits on this; the check stops at the
-    // first fast resolver, and the tunnel is raised only after every measured
-    // resolver was slow, proved to carry the stream, and proved faster than
-    // the best direct path.
+    // fast direct path. The check stops at the first fast resolver, and the
+    // tunnel is raised only after every measured resolver was slow, proved to
+    // carry the stream, and proved faster than the best direct path. Playback
+    // waits for this verdict for at most WARP_PLAYBACK_HEAD_START_MS, then
+    // starts direct and is re-prepared once the verdict settles.
     LaunchedEffect(sel?.link, warpConfigured, warpRetry) {
         val cur = sel ?: return@LaunchedEffect
         if (cur.link.isBlank() || !warpConfigured) return@LaunchedEffect
         if (warpForLink == cur.link) return@LaunchedEffect
+        // Lets a blocking resolver sweep abandon promptly when this effect is
+        // cancelled (link switch, transport toggle) instead of keeping the
+        // probe lock and competing with the new assessment.
+        val assessment = kotlinx.coroutines.currentCoroutineContext()
         // A new assessment supersedes any earlier verdict immediately. If
         // this run is cancelled by a quick A -> B -> A switch, the returning
         // link must not still look settled (its tunnel was already dropped)
         // and leave the badge stuck on an in-flight state forever.
         warpForLink = null
+        warpConsentFor = null
         warpUi = WarpUiState(WarpPhase.CHECKING, "checking DNS resolvers…")
         withContext(Dispatchers.IO) {
             WarpSession.stop()
@@ -1644,7 +1779,8 @@ fun PlayerScreen(
             dnsTuner.measureResolvers(
                 cur.link,
                 stopWhen = { it >= WARP_SLOW_KBPS },
-            ) { client -> probePath(cur.link, client) }
+                shouldStop = { !assessment.isActive },
+            ) { client -> probePath(cur.link, client, WARP_DNS_PROBE_MS) }
         }
         val dnsText = formatDnsSpeeds(speeds)
         val bestDirect = speeds.maxOfOrNull { it.second }?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
@@ -1653,12 +1789,14 @@ fun PlayerScreen(
             Log.i("VegaWarp", "not needed: $dnsText")
             DiagLog.noteWarp(ctx, "not needed\ndns: $dnsText")
             warpForLink = cur.link
+            reloadIfPathChanged(cur.link)
             return@LaunchedEffect
         }
         // Slow on every resolver: ask for VPN consent, bring WARP up, then
         // prove it end to end before trusting it.
         val intent = WarpSession.consentIntent(ctx)
         if (intent != null) {
+            warpConsentFor = cur.link
             warpUi = WarpUiState(WarpPhase.CONNECTING, "waiting for VPN permission…")
             val deferred = CompletableDeferred<Boolean>()
             vpnResult = deferred
@@ -1667,12 +1805,14 @@ fun PlayerScreen(
                 launched && withTimeoutOrNull(180_000L) { deferred.await() } == true
             } finally {
                 vpnResult = null
+                warpConsentFor = null
             }
             if (!granted) {
                 warpUi = WarpUiState(WarpPhase.NOT_CONNECTED, "VPN permission not granted — tap / OK to retry")
                 Log.i("VegaWarp", "consent not granted (launched=$launched)")
                 DiagLog.noteWarp(ctx, "slow everywhere: $dnsText\nconsent not granted (launched=$launched)")
                 warpForLink = cur.link
+                reloadIfPathChanged(cur.link)
                 return@LaunchedEffect
             }
         }
@@ -1689,6 +1829,7 @@ fun PlayerScreen(
                 Log.i("VegaWarp", "start failed: $why")
                 DiagLog.noteWarp(ctx, "slow everywhere: $dnsText\nstart failed: $why")
                 warpForLink = cur.link
+                reloadIfPathChanged(cur.link)
                 return@LaunchedEffect
             }
             // New sockets must be opened through the tunnel before we judge
@@ -1727,7 +1868,6 @@ fun PlayerScreen(
                     "trace: ${trace?.replace('\n', ' ')?.take(160) ?: "unavailable"}\n" +
                     "decision: $verdict",
             )
-            warpForLink = cur.link
         } finally {
             // Cancelled or rejected: never leave a tunnel behind, and drop
             // sockets that were opened through it.
@@ -1738,6 +1878,10 @@ fun PlayerScreen(
                 }
             }
         }
+        // Settled and, if rejected, already torn down: now it is safe to
+        // rebuild playback on the chosen path without racing the VPN state.
+        warpForLink = cur.link
+        reloadIfPathChanged(cur.link)
     }
     // Do not reveal the chrome when a buffer crosses the slow-server
     // threshold: it used to pop up just as the stall ended (the tick
@@ -3624,6 +3768,8 @@ private fun resizeLabel(mode: Int): String = when (mode) {
 /** Bounded read used to compare network paths before playback. */
 private const val WARP_PROBE_BYTES = 512 * 1024L
 private const val WARP_PROBE_MAX_MS = 6000L
+/** Budget for one resolver's probe during the first WARP check. */
+private const val WARP_DNS_PROBE_MS = 4500L
 // HLS playlists are normally a few KB; cap the read so a mislabelled URL
 // cannot pull a whole film into memory during the probe.
 private const val WARP_PLAYLIST_MAX_BYTES = 512 * 1024L

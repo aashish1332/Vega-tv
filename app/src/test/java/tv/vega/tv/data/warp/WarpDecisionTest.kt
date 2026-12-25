@@ -83,6 +83,45 @@ class WarpDecisionTest {
         assertFalse(shouldRetryWarpOnStall(null))
     }
 
+    @Test fun playbackReloadsOnlyWhenPreparedPathIsStale() {
+        // Direct playback started while WARP was still being proved.
+        assertTrue(warpNeedsPlaybackReload(WarpPhase.CONNECTED, "a", false, "a"))
+        assertFalse(warpNeedsPlaybackReload(WarpPhase.NOT_NEEDED, "a", false, "a"))
+        assertFalse(warpNeedsPlaybackReload(WarpPhase.NOT_CONNECTED, "a", false, "a"))
+        // Playback started through WARP, which was later dropped or revoked.
+        assertFalse(warpNeedsPlaybackReload(WarpPhase.CONNECTED, "a", true, "a"))
+        assertTrue(warpNeedsPlaybackReload(WarpPhase.NOT_CONNECTED, "a", true, "a"))
+        assertTrue(warpNeedsPlaybackReload(WarpPhase.NOT_NEEDED, "a", true, "a"))
+        // Not prepared yet, another link, or blank: nothing to reload.
+        assertFalse(warpNeedsPlaybackReload(WarpPhase.CONNECTED, null, false, "a"))
+        assertFalse(warpNeedsPlaybackReload(WarpPhase.CONNECTED, "b", false, "a"))
+        assertFalse(warpNeedsPlaybackReload(WarpPhase.NOT_CONNECTED, "a", true, ""))
+    }
+
+    @Test fun failoverWaitsForWarpAndNeverAbandonsStreamEarly() {
+        // Assessment still in flight, or verdict belongs to another link.
+        assertTrue(shouldHoldFailover(true, null, "a", WarpPhase.CHECKING, "a", 0, 0))
+        assertTrue(shouldHoldFailover(true, "b", "a", WarpPhase.NOT_CONNECTED, "a", 0, 0))
+        // Verdict won, but the prepare on the direct path is still current:
+        // hold until the reload revision it was started at is superseded.
+        assertTrue(shouldHoldFailover(true, "a", "a", WarpPhase.CONNECTED, "a", 0, 1))
+        // Nothing prepared for this link yet.
+        assertTrue(shouldHoldFailover(true, "a", "a", WarpPhase.CONNECTED, null, 0, 0))
+        // The connected verdict's prepare already ran: ordinary errors.
+        assertFalse(shouldHoldFailover(true, "a", "a", WarpPhase.CONNECTED, "a", 1, 1))
+        // Verdict settled without WARP: ordinary errors once prepared.
+        assertFalse(shouldHoldFailover(true, "a", "a", WarpPhase.NOT_NEEDED, "a", 0, 0))
+        assertFalse(shouldHoldFailover(true, "a", "a", WarpPhase.NOT_CONNECTED, "a", 0, 0))
+        // WARP disabled or blank link: never hold.
+        assertFalse(shouldHoldFailover(false, null, "a", WarpPhase.CHECKING, "a", 0, 0))
+        assertFalse(shouldHoldFailover(true, null, "", WarpPhase.CHECKING, null, 0, 0))
+    }
+
+    @Test fun headStartIsBoundedButLongEnoughForDnsCheck() {
+        assertTrue(WARP_PLAYBACK_HEAD_START_MS >= 8_000L)
+        assertTrue(WARP_PLAYBACK_HEAD_START_MS <= 15_000L)
+    }
+
     @Test fun badgeAlwaysNamesWarpPhase() {
         assertEquals("WARP: connected", WarpUiState(WarpPhase.CONNECTED, "").label)
         assertEquals("WARP: not connected", WarpUiState(WarpPhase.NOT_NEEDED, "").label)

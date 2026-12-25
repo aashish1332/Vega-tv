@@ -48,6 +48,63 @@ fun shouldRetryWarpOnStall(phase: WarpPhase?): Boolean =
     phase == WarpPhase.NOT_NEEDED || phase == WarpPhase.NOT_CONNECTED
 
 /**
+ * How long playback may wait for the first WARP verdict before starting the
+ * direct path. It covers measuring resolvers plus a short tunnel proof, not
+ * the VPN consent dialog (the user decides how long that stays up): after
+ * this the stream starts direct, and a later CONNECTED verdict re-prepares it
+ * through the tunnel.
+ */
+const val WARP_PLAYBACK_HEAD_START_MS = 12_000L
+
+/**
+ * After a verdict, does playback already prepared for [link] need to be
+ * re-prepared because the path it started on is not the chosen one?
+ *
+ * Direct playback started while WARP was still being proved must be rebuilt
+ * once WARP is connected. A playback started on WARP must be rebuilt when the
+ * tunnel was dropped. Nothing to do when [link] was not prepared yet: the
+ * playback effect starts on the final path by itself.
+ */
+fun warpNeedsPlaybackReload(
+    verdict: WarpPhase,
+    preparedForLink: String?,
+    preparedWithWarp: Boolean,
+    link: String,
+): Boolean {
+    if (link.isBlank() || preparedForLink != link) return false
+    return preparedWithWarp != (verdict == WarpPhase.CONNECTED)
+}
+
+/**
+ * While WARP is configured and its verdict for [link] is still pending (or a
+ * connected verdict has not yet been turned into a WARP playback), a playback
+ * error or a slow-buffer failover is the broken direct path talking: it must
+ * not abandon the stream WARP is fixing. Once a verdict is settled and
+ * playback uses that path, ordinary failover resumes.
+ *
+ * [preparedAtRev] is the reload revision the last successful prepare for
+ * [link] was started at, and [reloadRev] the latest one requested. They differ
+ * exactly while a connected verdict's re-prepare is still pending. If the
+ * re-prepare already ran and the tunnel was not up (so it prepared direct),
+ * failover is not held: there is nothing left for WARP to switch to.
+ */
+fun shouldHoldFailover(
+    warpConfigured: Boolean,
+    verdictForLink: String?,
+    link: String,
+    phase: WarpPhase?,
+    preparedForLink: String?,
+    preparedAtRev: Int,
+    reloadRev: Int,
+): Boolean {
+    if (!warpConfigured) return false
+    if (link.isBlank()) return false
+    if (verdictForLink != link) return true
+    if (phase != WarpPhase.CONNECTED) return false
+    return preparedForLink != link || preparedAtRev != reloadRev
+}
+
+/**
  * Persistent WARP indicator state. [detail] is a short human reason or the
  * measured speeds, shown next to the phase label.
  */
