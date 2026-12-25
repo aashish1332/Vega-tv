@@ -430,9 +430,9 @@ fun SettingsScreen(onBack: () -> Unit) {
             Text("In-app WARP tunnel (player)", style = MaterialTheme.typography.titleMedium)
             Text(
                 if (warpConfig.isBlank()) {
-                    "Built into this app (WireGuard VPN), no extra app needed. Registering creates a free WARP device; the player compares WARP with the default path each session and keeps whichever is faster. Only this app's traffic uses it."
+                    "Built into this app (WireGuard VPN), no extra app needed. Registering creates a free WARP device. The player only tries WARP when the stream is slow through every DNS resolver; it then keeps WARP only if the stream is measurably faster through it. Only this app's traffic uses it."
                 } else {
-                    "Configured. The player starts it for this app only, compares it with the default path each session, and drops it when slower. Nothing else on the TV is routed."
+                    "Configured. The player only connects WARP when the stream is slow through every DNS resolver, proves it works, and keeps it only if the stream is faster. The badge in the player always shows its state (press OK on it to retry after a failure); nothing else on the TV is routed."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

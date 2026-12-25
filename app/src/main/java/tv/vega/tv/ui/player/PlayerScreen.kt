@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.ViewGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -73,6 +74,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -125,12 +127,19 @@ import tv.vega.tv.data.diag.DiagLog
 import tv.vega.tv.data.history.WatchEntry
 import tv.vega.tv.data.net.NetClients
 import tv.vega.tv.data.net.VideoDnsTuner
+import tv.vega.tv.data.warp.WARP_SLOW_KBPS
+import tv.vega.tv.data.warp.WarpPhase
 import tv.vega.tv.data.warp.WarpSession
+import tv.vega.tv.data.warp.WarpUiState
 import tv.vega.tv.data.warp.fetchExitTrace
+import tv.vega.tv.data.warp.formatDnsSpeeds
 import tv.vega.tv.data.warp.isHlsUrl
 import tv.vega.tv.data.warp.nextHlsProbeTarget
 import tv.vega.tv.data.warp.shouldKeepWarp
+import tv.vega.tv.data.warp.shouldRetryWarpOnStall
+import tv.vega.tv.data.warp.shouldTryWarp
 import tv.vega.tv.data.warp.traceSaysWarpOff
+import kotlinx.coroutines.NonCancellable
 import tv.vega.tv.data.model.VegaStream
 import tv.vega.tv.data.model.SkipInterval
 import tv.vega.tv.data.model.identityKey
@@ -505,6 +514,16 @@ fun PlayerScreen(
             .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
             .build()
     }
+    // Drop idle sockets whenever the network path changes: connections pooled
+    // before WARP came up bypass the tunnel, and connections opened through
+    // the tunnel are dead once it stops. Active streams are not interrupted by
+    // evictAll; only idle keep-alive sockets are closed.
+    val evictPlayerPools = remember {
+        Runnable {
+            releaseSockets.run()
+            probeClient.connectionPool.evictAll()
+        }
+    }
 
     /** Reads up to [WARP_PROBE_BYTES] from an open source, then closes it. */
     fun measureSource(source: DataSource): Double {
@@ -536,8 +555,8 @@ fun PlayerScreen(
      * segment's bytes are what gets measured. Measuring the playlist itself
      * would compare two tiny text fetches instead of video throughput.
      */
-    suspend fun probePath(link: String): Double = withContext(Dispatchers.IO) {
-        val factory = tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(probeClient))
+    suspend fun probePath(link: String, client: okhttp3.OkHttpClient = probeClient): Double = withContext(Dispatchers.IO) {
+        val factory = tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(client))
         fun bytesFrom(url: String): Double {
             val source = factory.createDataSource()
             return try {
@@ -686,7 +705,10 @@ fun PlayerScreen(
             // the configured default again. The TV's own DNS is never touched.
             NetClients.adaptiveDns.clear()
             // The VPN is player-scoped: leaving the player always drops it.
-            WarpSession.stop()
+            // Pool eviction is quick; backend teardown blocks, so it runs on
+            // WarpSession's own worker instead of the main thread.
+            evictPlayerPools.run()
+            WarpSession.stopAsync()
         }
     }
     // Swap provider-authorized headers per stream.
@@ -1444,10 +1466,15 @@ fun PlayerScreen(
         }
     }
 
-    // One WARP comparison per player session: the decision holds across
-    // episodes and server switches until the player closes.
-    var warpChecked by remember { mutableStateOf(false) }
-    var warpStatus by remember { mutableStateOf<String?>(null) }
+    // Live WARP indicator state: shown persistently in the player, never
+    // only while buffering. Needs a config and auto mode to ever connect.
+    val warpConfigured = warpAuto && warpIni.isNotBlank()
+    var warpUi by remember { mutableStateOf<WarpUiState?>(null) }
+    // Bumped to re-assess: WARP failed/denied earlier, or the stream stalled.
+    var warpRetry by remember { mutableIntStateOf(0) }
+    var warpSlowRetried by remember(sel?.link) { mutableStateOf(false) }
+    // Link whose WARP decision is already settled (tunnel, if any, is for it).
+    var warpForLink by remember { mutableStateOf<String?>(null) }
     var vpnResult by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
     val vpnConsent = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -1472,84 +1499,6 @@ fun PlayerScreen(
             showUI = true
             touch()
             return@LaunchedEffect
-        }
-        // Compare the default path with WARP once per session, and keep the
-        // tunnel only when it actually delivers more. Each probe is a bounded
-        // read of the same stream on an isolated connection pool.
-        if (warpAuto && warpIni.isNotBlank() && !warpChecked) {
-            warpChecked = true
-            dataSourceWith(cur.headers)
-            warpStatus = "Checking connection…"
-            val direct = probePath(cur.link)
-            // VpnService.prepare is a binder call; keep it off the main thread.
-            val consent = withContext(Dispatchers.IO) { WarpSession.consentIntent(ctx) }
-            val approved = if (consent == null) {
-                true
-            } else {
-                warpStatus = "Approve the VPN dialog once"
-                val deferred = CompletableDeferred<Boolean>()
-                vpnResult = deferred
-                vpnConsent.launch(consent)
-                val ok = withTimeoutOrNull(180_000) { deferred.await() } ?: false
-                vpnResult = null
-                ok
-            }
-            var warp = -1.0
-            var failure: String? = null
-            var trace: String? = null
-            if (approved) {
-                warpStatus = "Starting WARP…"
-                failure = withContext(Dispatchers.IO) {
-                    runCatching { WarpSession.start(ctx, warpIni) }
-                        .exceptionOrNull()
-                        ?.let { "${it.javaClass.simpleName}: ${it.message}" }
-                }
-                var tunnelWasUp = false
-                if (failure == null && WarpSession.isUp) {
-                    tunnelWasUp = true
-                    trace = withContext(Dispatchers.IO) { fetchExitTrace() }
-                    // Cloudflare saying warp=off proves the tunnel is not
-                    // carrying this app's traffic even though it reported UP.
-                    if (traceSaysWarpOff(trace)) {
-                        failure = "exit trace still direct (warp=off)"
-                    }
-                }
-                if (failure == null && WarpSession.isUp) {
-                    warp = probePath(cur.link)
-                    if (warp <= 0.0) failure = "probe through WARP failed"
-                }
-                if (failure == null && !WarpSession.isUp) {
-                    failure = if (tunnelWasUp) "tunnel went down" else "tunnel did not come up"
-                }
-            }
-            val keep = warp > 0.0 && WarpSession.isUp && shouldKeepWarp(direct, warp)
-            if (keep) {
-                warpStatus = "WARP is faster"
-            } else {
-                withContext(Dispatchers.IO) { WarpSession.stop() }
-                warpStatus = when {
-                    !approved -> "VPN not approved — using direct"
-                    failure != null -> "WARP failed — using direct"
-                    warp < 0.0 -> null
-                    else -> "Default is faster"
-                }
-            }
-            val decision = when {
-                keep -> "warp"
-                !approved -> "direct (consent denied)"
-                failure != null -> "direct (WARP failed)"
-                else -> "direct"
-            }
-            val summary = "consent=${if (consent == null) "not-needed" else if (approved) "approved" else "denied"}\n" +
-                "direct=${"%.1f".format(direct)} KB/s\n" +
-                "warp=${if (warp < 0.0) "n/a" else "%.1f".format(warp) + " KB/s"}\n" +
-                "exit=${trace ?: "n/a"}\n" +
-                "decision=$decision" +
-                (failure?.let { "\nerror=$it" } ?: "")
-            Log.i("VegaWarp", summary.replace("\n", " | "))
-            withContext(Dispatchers.IO) { DiagLog.noteWarp(ctx, summary) }
-            kotlinx.coroutines.delay(800)
-            warpStatus = null
         }
         runCatching {
             dataSourceWith(cur.headers)
@@ -1640,6 +1589,156 @@ fun PlayerScreen(
         failoverLabel = "Pixeldrain is throttled — switching server…"
         vm.selectFailover(next)
     }
+
+    // Turning auto WARP off (or losing the link) must not leave a tunnel up.
+    LaunchedEffect(warpConfigured, sel?.link) {
+        if (!warpConfigured || sel == null || sel.link.isBlank()) {
+            withContext(Dispatchers.IO) {
+                WarpSession.stop()
+                evictPlayerPools.run()
+            }
+            warpUi = null
+            warpForLink = null
+        }
+    }
+
+    // A real stall past the slow-server threshold is grounds to look again,
+    // once per link: the first look may have landed before the network
+    // settled, or WARP may have been denied or failed. Only a settled verdict
+    // is re-run: cancelling an assessment that is still measuring, waiting for
+    // consent, or probing would throw that work away and start it over. A
+    // connected tunnel is never torn down by a stall. OK/tap on the badge
+    // retries a failed attempt too.
+    LaunchedEffect(bufferingSlow, sel?.link, warpConfigured) {
+        if (!bufferingSlow || !warpConfigured || warpSlowRetried) return@LaunchedEffect
+        if (sel?.link.isNullOrBlank()) return@LaunchedEffect
+        if (!shouldRetryWarpOnStall(warpUi?.phase)) return@LaunchedEffect
+        warpSlowRetried = true
+        warpForLink = null
+        warpRetry++
+    }
+
+    // WARP is a fallback for one situation only: no DNS resolver measured a
+    // fast direct path. Playback never waits on this; the check stops at the
+    // first fast resolver, and the tunnel is raised only after every measured
+    // resolver was slow, proved to carry the stream, and proved faster than
+    // the best direct path.
+    LaunchedEffect(sel?.link, warpConfigured, warpRetry) {
+        val cur = sel ?: return@LaunchedEffect
+        if (cur.link.isBlank() || !warpConfigured) return@LaunchedEffect
+        if (warpForLink == cur.link) return@LaunchedEffect
+        // A new assessment supersedes any earlier verdict immediately. If
+        // this run is cancelled by a quick A -> B -> A switch, the returning
+        // link must not still look settled (its tunnel was already dropped)
+        // and leave the badge stuck on an in-flight state forever.
+        warpForLink = null
+        warpUi = WarpUiState(WarpPhase.CHECKING, "checking DNS resolvers…")
+        withContext(Dispatchers.IO) {
+            WarpSession.stop()
+            evictPlayerPools.run()
+        }
+        dataSourceWith(cur.headers)
+        // Once one resolver proves the stream is fast, WARP is ruled out:
+        // stop measuring instead of probing the remaining resolvers too.
+        val speeds = withContext(Dispatchers.IO) {
+            dnsTuner.measureResolvers(
+                cur.link,
+                stopWhen = { it >= WARP_SLOW_KBPS },
+            ) { client -> probePath(cur.link, client) }
+        }
+        val dnsText = formatDnsSpeeds(speeds)
+        val bestDirect = speeds.maxOfOrNull { it.second }?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        if (!shouldTryWarp(speeds.map { it.second })) {
+            warpUi = WarpUiState(WarpPhase.NOT_NEEDED, "direct is fast · $dnsText")
+            Log.i("VegaWarp", "not needed: $dnsText")
+            DiagLog.noteWarp(ctx, "not needed\ndns: $dnsText")
+            warpForLink = cur.link
+            return@LaunchedEffect
+        }
+        // Slow on every resolver: ask for VPN consent, bring WARP up, then
+        // prove it end to end before trusting it.
+        val intent = WarpSession.consentIntent(ctx)
+        if (intent != null) {
+            warpUi = WarpUiState(WarpPhase.CONNECTING, "waiting for VPN permission…")
+            val deferred = CompletableDeferred<Boolean>()
+            vpnResult = deferred
+            val launched = runCatching { vpnConsent.launch(intent) }.isSuccess
+            val granted = try {
+                launched && withTimeoutOrNull(180_000L) { deferred.await() } == true
+            } finally {
+                vpnResult = null
+            }
+            if (!granted) {
+                warpUi = WarpUiState(WarpPhase.NOT_CONNECTED, "VPN permission not granted — tap / OK to retry")
+                Log.i("VegaWarp", "consent not granted (launched=$launched)")
+                DiagLog.noteWarp(ctx, "slow everywhere: $dnsText\nconsent not granted (launched=$launched)")
+                warpForLink = cur.link
+                return@LaunchedEffect
+            }
+        }
+        warpUi = WarpUiState(WarpPhase.CONNECTING, "direct is slow · $dnsText")
+        var keep = false
+        try {
+            val startError = withContext(Dispatchers.IO) {
+                runCatching { WarpSession.start(ctx, warpIni) }.exceptionOrNull()
+            }
+            if (startError != null) {
+                val rawWhy = startError.message ?: startError.javaClass.simpleName
+                val why = rawWhy.replace('\n', ' ').replace('\r', ' ').trim().take(48).ifBlank { "unknown error" }
+                warpUi = WarpUiState(WarpPhase.NOT_CONNECTED, "could not start · $why — tap / OK to retry")
+                Log.i("VegaWarp", "start failed: $why")
+                DiagLog.noteWarp(ctx, "slow everywhere: $dnsText\nstart failed: $why")
+                warpForLink = cur.link
+                return@LaunchedEffect
+            }
+            // New sockets must be opened through the tunnel before we judge
+            // it: pooled direct sockets would otherwise keep carrying playback
+            // around the VPN while the probe measured WARP.
+            withContext(Dispatchers.IO) { evictPlayerPools.run() }
+            // Prove the tunnel carries our traffic and beats the best direct path.
+            val trace = withContext(Dispatchers.IO) {
+                runCatching { fetchExitTrace() }.getOrNull()
+            }
+            val warpOff = traceSaysWarpOff(trace)
+            val warpKbps = if (warpOff) 0.0 else withContext(Dispatchers.IO) {
+                runCatching { probePath(cur.link, probeClient) }.getOrDefault(0.0)
+            }
+            val warpUp = WarpSession.isUp
+            val faster = shouldKeepWarp(bestDirect, warpKbps)
+            keep = warpKbps > 0.0 && warpUp && !warpOff && faster
+            val why = when {
+                warpOff -> "exit node reports warp=off"
+                warpKbps <= 0.0 -> "stream unreachable through WARP"
+                !warpUp -> "tunnel went down"
+                else -> "direct ${bestDirect.toInt()} vs WARP ${warpKbps.toInt()} KB/s"
+            }
+            warpUi = if (keep) {
+                WarpUiState(WarpPhase.CONNECTED, "direct ${bestDirect.toInt()} → WARP ${warpKbps.toInt()} KB/s")
+            } else {
+                WarpUiState(WarpPhase.NOT_CONNECTED, "WARP not used: $why — tap / OK to retry")
+            }
+            val verdict = if (keep) "keep" else "stop ($why)"
+            Log.i("VegaWarp", "slow everywhere: $dnsText; $verdict")
+            DiagLog.noteWarp(
+                ctx,
+                "slow everywhere: $dnsText\n" +
+                    "direct best: $bestDirect KB/s\n" +
+                    "warp: $warpKbps KB/s\n" +
+                    "trace: ${trace?.replace('\n', ' ')?.take(160) ?: "unavailable"}\n" +
+                    "decision: $verdict",
+            )
+            warpForLink = cur.link
+        } finally {
+            // Cancelled or rejected: never leave a tunnel behind, and drop
+            // sockets that were opened through it.
+            if (!keep) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    WarpSession.stop()
+                    evictPlayerPools.run()
+                }
+            }
+        }
+    }
     // Do not reveal the chrome when a buffer crosses the slow-server
     // threshold: it used to pop up just as the stall ended (the tick
     // that noticed 6s often lands after READY), covering the resumed
@@ -1702,7 +1801,22 @@ fun PlayerScreen(
         skips = skips,
         isBuffering = stalledSince != 0L,
         bufferingSlow = bufferingSlow,
-        warpStatus = warpStatus,
+        warpUi = warpUi ?: if (warpConfigured) {
+            WarpUiState(WarpPhase.CHECKING, "checking DNS resolvers…")
+        } else {
+            // Opted out is a neutral state, not a failure: grey badge.
+            WarpUiState(WarpPhase.NOT_NEEDED, "off in Settings")
+        },
+        onWarpTap = if (warpConfigured && warpUi?.phase == WarpPhase.NOT_CONNECTED) {
+            // Tapping the badge is the manual retry once the automatic look
+            // has settled without a tunnel (denied, failed, or not faster).
+            {
+                warpForLink = null
+                warpRetry++
+            }
+        } else {
+            null
+        },
         isPlaying = isPlayingNow,
         speed = speedNow,
         statsOpen = statsOpen,
@@ -1899,8 +2013,10 @@ private fun PlayerChrome(
     skips: List<Skip>,
     isBuffering: Boolean,
     bufferingSlow: Boolean,
-    /** Non-null while the session compares the default path with WARP. */
-    warpStatus: String?,
+    /** Always-present WARP state shown in the corner badge, never hidden. */
+    warpUi: WarpUiState,
+    /** Non-null only when tapping the badge retries WARP (attempt failed/denied). */
+    onWarpTap: (() -> Unit)?,
     isPlaying: Boolean,
     speed: Float,
     statsOpen: Boolean,
@@ -1961,6 +2077,12 @@ private fun PlayerChrome(
     // A counter, not a boolean: while focus moves between regions, one fires
     // "lost" and another fires "gained", and only the running total is stable.
     var controlFocusCount by remember { mutableIntStateOf(0) }
+    // The WARP retry badge sits outside those three rows, but while it holds
+    // focus OK must reach its onClick instead of toggling playback.
+    var warpFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(onWarpTap == null) {
+        if (onWarpTap == null) warpFocused = false
+    }
 
     LaunchedEffect(showUI, menuOpen, switching, hasMedia) {
         if (showUI && !menuOpen && switching == null && hasMedia) {
@@ -1971,11 +2093,14 @@ private fun PlayerChrome(
         } else if (!showUI || menuOpen || !hasMedia) {
             // Controls leaving the screen must not leave a phantom focus count.
             controlFocusCount = 0
+            warpFocused = false
             onControlFocus(false)
             onScrubberFocus(false)
         }
     }
-    LaunchedEffect(controlFocusCount) { onControlFocus(controlFocusCount > 0) }
+    LaunchedEffect(controlFocusCount, warpFocused) {
+        onControlFocus(controlFocusCount > 0 || warpFocused)
+    }
 
     fun trackControlFocus(focused: Boolean) {
         if (focused) controlFocusCount++ else if (controlFocusCount > 0) controlFocusCount--
@@ -2079,20 +2204,13 @@ private fun PlayerChrome(
         // Buffering: a spinner is only honest for the first seconds; after that
         // the honest label is the stall, because a TV that buffers for a minute
         // while showing a spinner looks identical to one that is working.
-        if ((isBuffering || warpStatus != null) && switching == null) {
+        if (isBuffering && switching == null) {
             Column(
                 Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 VegaSpinner()
-                if (warpStatus != null) {
-                    Text(
-                        warpStatus,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xCCFFFFFF),
-                        modifier = Modifier.padding(top = 12.dp),
-                    )
-                } else if (bufferingSlow) {
+                if (bufferingSlow) {
                     // Keep the choice visible even after the chrome auto-hides:
                     // a stalled server must never look like an idle spinner.
                     Text(
@@ -2192,6 +2310,25 @@ private fun PlayerChrome(
                 modifier = Modifier.align(Alignment.Center),
             )
         }
+
+        // Live WARP state, permanently visible: the tunnel belongs to this
+        // player, so the viewer can always tell whether it is on, being
+        // checked, or off — without opening a panel or waiting for a stall.
+        // Sits below the top bar so it never covers the title or server tag.
+        WarpBadge(
+            state = warpUi,
+            onTap = onWarpTap?.let { retry ->
+                {
+                    retry()
+                    // Retrying removes the badge's focusability; hand focus
+                    // back to play/pause so the remote is never left with no
+                    // focus target until the chrome hides.
+                    runCatching { playFocus.requestFocus() }
+                }
+            },
+            onFocusChanged = { warpFocused = it },
+            modifier = Modifier.align(Alignment.TopEnd).padding(top = 84.dp, end = 24.dp),
+        )
 
         if (showUI && !menuOpen && autoNextLeft == null && switching == null) {
             PlayerTopBar(
@@ -2329,6 +2466,73 @@ private fun skipLabel(title: String): String {
 }
 
 /** Top row: exit, what is playing, and which server is carrying it. */
+/**
+ * Always-on WARP state pill. Drawn outside the chrome so it survives the idle
+ * hide, buffering and menus; focusable/clickable only when [onTap] retries a
+ * failed or denied attempt, so touch and a TV remote's OK button both work.
+ */
+@Composable
+private fun WarpBadge(
+    state: WarpUiState,
+    onTap: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    onFocusChanged: (Boolean) -> Unit = {},
+) {
+    val accent = when (state.phase) {
+        WarpPhase.CONNECTED -> Color(0xFF4ADE80)
+        WarpPhase.CHECKING, WarpPhase.CONNECTING -> Color(0xFFFBBF24)
+        WarpPhase.NOT_NEEDED -> Color(0xFF9CA3AF)
+        WarpPhase.NOT_CONNECTED -> Color(0xFFF87171)
+    }
+    val shape = RoundedCornerShape(12.dp)
+    var focused by remember { mutableStateOf(false) }
+    // A retry takes focusability away; never leave a stale focus ring behind.
+    LaunchedEffect(onTap == null) { if (onTap == null) focused = false }
+    // Read by focusable()/clickable; onFocusEvent must sit before it to see
+    // the focus target's state.
+    val click = if (onTap != null) {
+        Modifier
+            .onFocusEvent {
+                focused = it.isFocused
+                onFocusChanged(it.isFocused)
+            }
+            .clickable(role = Role.Button, onClick = onTap)
+    } else Modifier
+    Column(
+        modifier
+            .widthIn(max = 380.dp)
+            .clip(shape)
+            .background(Color(0xCC14100F))
+            .border(if (focused && onTap != null) 2.dp else 0.dp, accent, shape)
+            .then(click)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.End,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                state.label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (state.detail.isNotBlank()) {
+            Text(
+                state.detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xCCFFFFFF),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 16.dp, top = 2.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun PlayerTopBar(
     onExit: () -> Unit,

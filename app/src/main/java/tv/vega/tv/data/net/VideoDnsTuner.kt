@@ -5,6 +5,10 @@ package tv.vega.tv.data.net
 import android.net.Uri
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -37,6 +41,10 @@ class VideoDnsTuner(
     private val running: MutableSet<String> =
         java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val bootstrap: OkHttpClient by lazy { OkHttpClient.Builder().build() }
+    // Serialises probe transfers between tune() and measureResolvers(): the
+    // two background checks must never open competing connections to the
+    // same stream host, and a stream server must only see one probe at a time.
+    private val probeGate = Mutex()
 
     private fun doh(url: String): Dns? = runCatching {
         DnsOverHttps.Builder().client(bootstrap).url(url.toHttpUrl()).build()
@@ -57,16 +65,7 @@ class VideoDnsTuner(
         if (adaptive.pinnedFor(host) != null) return "pinned"
         if (!running.add(host)) return null
         try {
-            val candidates = ArrayList<Pair<String, Dns>>()
-            val seen = HashSet<Dns>()
-            fun add(label: String, dns: Dns?) {
-                if (dns != null && seen.add(dns)) candidates.add(label to dns)
-            }
-            add("current", adaptive.fallback)
-            add("system", Dns.SYSTEM)
-            add("cloudflare", doh("https://cloudflare-dns.com/dns-query"))
-            add("google", doh("https://dns.google/dns-query"))
-
+            val candidates = candidates()
             val scores = LinkedHashMap<String, Double>()
             val scoreByAddresses = HashMap<String, Double>()
             for ((label, dns) in candidates) {
@@ -74,7 +73,9 @@ class VideoDnsTuner(
                 if (addresses.isEmpty()) continue
                 val key = addresses.mapNotNull { it.hostAddress }.sorted().joinToString(",")
                 val score = scoreByAddresses.getOrPut(key) {
-                    measure(dns, url, sourceFor)
+                    // tune() is blocking and runs on an IO thread, so waiting
+                    // for the gate here cannot stall the main thread.
+                    runBlocking { probeGate.withLock { measure(dns, url, sourceFor) } }
                 }
                 scores[label] = score
                 if (score <= 0.0 && label != "current") {
@@ -103,20 +104,93 @@ class VideoDnsTuner(
         }
     }
 
+    private fun candidates(): List<Pair<String, Dns>> {
+        val list = ArrayList<Pair<String, Dns>>()
+        val seen = HashSet<Dns>()
+        fun add(label: String, dns: Dns?) {
+            if (dns != null && seen.add(dns)) list.add(label to dns)
+        }
+        add("current", adaptive.fallback)
+        add("system", Dns.SYSTEM)
+        add("cloudflare", doh("https://cloudflare-dns.com/dns-query"))
+        add("google", doh("https://dns.google/dns-query"))
+        return list
+    }
+
+    /**
+     * Measures the stream's speed through resolver candidates without
+     * pinning or side effects. [probe] does the actual transfer with the
+     * client it is handed (each client resolves only through one resolver).
+     * Runs one transfer at a time, serialised with [tune] through the same
+     * gate, and stops as soon as a score satisfies [stopWhen] (for example,
+     * one fast resolver already proves WARP is not needed; the candidates
+     * after it are then omitted instead of opening needless connections).
+     *
+     * @return label -> KB/s in candidate order; 0.0 means that resolver
+     *         failed or delivered nothing. Every candidate is reported unless
+     *         [stopWhen] ended the run early.
+     */
+    suspend fun measureResolvers(
+        url: String,
+        stopWhen: (Double) -> Boolean = { false },
+        probe: suspend (OkHttpClient) -> Double,
+    ): List<Pair<String, Double>> {
+        val host = runCatching { Uri.parse(url).host }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return emptyList()
+        val scores = ArrayList<Pair<String, Double>>()
+        val byAddresses = HashMap<String, Double>()
+        for ((label, dns) in candidates()) {
+            val addresses = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { dns.lookup(host) }.getOrNull().orEmpty()
+            }
+            if (addresses.isEmpty()) {
+                scores.add(label to 0.0)
+                if (stopWhen(0.0)) break
+                continue
+            }
+            val key = addresses.mapNotNull { it.hostAddress }.sorted().joinToString(",")
+            val known = byAddresses[key]
+            if (known != null) {
+                scores.add(label to known)
+                if (stopWhen(known)) break
+                continue
+            }
+            val client = clientFor(dns)
+            val raw = try {
+                probeGate.withLock { probe(client) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                0.0
+            } finally {
+                client.connectionPool.evictAll()
+            }
+            val score = if (raw.isFinite() && raw > 0.0) raw else 0.0
+            byAddresses[key] = score
+            scores.add(label to score)
+            if (stopWhen(score)) break
+        }
+        return scores
+    }
+
+    /** Client bound to one resolver with its own pool, safe to evict after. */
+    private fun clientFor(dns: Dns): OkHttpClient =
+        // An own pool: OkHttpClient.newBuilder() would share the player's pool,
+        // and evicting this probe's connections must never touch playback's.
+        base.newBuilder()
+            .dns(dns)
+            .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
     /** KB/s over one bounded read through [dns], or 0 on any failure. */
     private fun measure(
         dns: Dns,
         url: String,
         sourceFor: (OkHttpClient) -> DataSource,
     ): Double {
-        // An own pool: OkHttpClient.newBuilder() would share the player's pool,
-        // and evicting this probe's connections must never touch playback's.
-        val client = base.newBuilder()
-            .dns(dns)
-            .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))
-            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-            .build()
+        val client = clientFor(dns)
         val source = sourceFor(client)
         return try {
             source.open(

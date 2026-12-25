@@ -9,6 +9,7 @@ import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
 import java.io.BufferedReader
 import java.io.StringReader
+import java.util.concurrent.Executors
 
 /**
  * Owns the WARP tunnel the player turns on and off.
@@ -38,6 +39,11 @@ object WarpSession {
 
     private var backend: GoBackend? = null
     private val tunnel = PlayerTunnel()
+    // Single daemon thread for teardown requested from the main thread (a
+    // composable's onDispose): a blocking backend stop must never stall UI.
+    private val stopper = Executors.newSingleThreadExecutor { work ->
+        Thread(work, "vega-warp-stop").apply { isDaemon = true }
+    }
 
     @Volatile
     var isUp: Boolean = false
@@ -50,6 +56,7 @@ object WarpSession {
      * Brings WARP up with the persisted WireGuard [ini]. Throws when the
      * system refuses the VPN (no consent, another VPN active, bad config).
      */
+    @Synchronized
     fun start(context: Context, ini: String) {
         if (isUp) return
         val go = backend ?: GoBackend(context.applicationContext).also { backend = it }
@@ -60,11 +67,22 @@ object WarpSession {
     }
 
     /** Tears the tunnel down; safe to call when it is already down. */
+    @Synchronized
     fun stop() {
         if (!isUp) return
         runCatching { backend?.setState(tunnel, Tunnel.State.DOWN, null) }
             .onFailure { Log.w(TAG, "WARP stop failed", it) }
         isUp = false
         Log.i(TAG, "WARP down")
+    }
+
+    /**
+     * Off-main teardown for composable disposal. Serialised with [start] and
+     * [stop] by the monitor, so a start already in flight always finishes
+     * before the tunnel is dropped rather than racing it.
+     */
+    fun stopAsync() {
+        runCatching { stopper.execute { stop() } }
+            .onFailure { Log.w(TAG, "WARP stopAsync failed", it) }
     }
 }
