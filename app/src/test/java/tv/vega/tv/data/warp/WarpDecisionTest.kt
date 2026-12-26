@@ -98,23 +98,53 @@ class WarpDecisionTest {
         assertFalse(warpNeedsPlaybackReload(WarpPhase.NOT_CONNECTED, "a", true, ""))
     }
 
+    @Test fun playbackOnATornDownTunnelIsAlwaysStale() {
+        // Prepared through the previous link's tunnel, then that tunnel was
+        // stopped: reload even when this link's own verdict is also CONNECTED,
+        // and reload direct when the verdict says direct.
+        assertTrue(warpNeedsPlaybackReload(WarpPhase.CONNECTED, "a", preparedWithWarp = true, link = "a", preparedOnStaleTunnel = true))
+        assertTrue(warpNeedsPlaybackReload(WarpPhase.NOT_NEEDED, "a", preparedWithWarp = true, link = "a", preparedOnStaleTunnel = true))
+        assertTrue(warpNeedsPlaybackReload(WarpPhase.NOT_CONNECTED, "a", preparedWithWarp = true, link = "a", preparedOnStaleTunnel = true))
+        // A direct prepare was never on a tunnel: a tunnel generation bump
+        // does not make it stale.
+        assertFalse(warpNeedsPlaybackReload(WarpPhase.NOT_NEEDED, "a", preparedWithWarp = false, link = "a", preparedOnStaleTunnel = true))
+        // Reloading again after the stale decision (now prepared on the new
+        // tunnel, generation current) settles: no endless reload loop.
+        assertFalse(warpNeedsPlaybackReload(WarpPhase.CONNECTED, "a", preparedWithWarp = true, link = "a", preparedOnStaleTunnel = false))
+    }
+
+    @Test fun droppedTunnelIsDetectedOnlyForTheSettledConnectedLink() {
+        assertTrue(warpTunnelDropped(true, "a", "a", WarpPhase.CONNECTED, tunnelUp = false))
+        // Tunnel still up, verdict not connected, other link, disabled: no.
+        assertFalse(warpTunnelDropped(true, "a", "a", WarpPhase.CONNECTED, tunnelUp = true))
+        assertFalse(warpTunnelDropped(true, "a", "a", WarpPhase.NOT_CONNECTED, tunnelUp = false))
+        assertFalse(warpTunnelDropped(true, "a", "a", WarpPhase.CHECKING, tunnelUp = false))
+        assertFalse(warpTunnelDropped(true, "b", "a", WarpPhase.CONNECTED, tunnelUp = false))
+        assertFalse(warpTunnelDropped(true, null, "a", WarpPhase.CONNECTED, tunnelUp = false))
+        assertFalse(warpTunnelDropped(true, "a", "a", null, tunnelUp = false))
+        assertFalse(warpTunnelDropped(false, "a", "a", WarpPhase.CONNECTED, tunnelUp = false))
+        assertFalse(warpTunnelDropped(true, "", "", WarpPhase.CONNECTED, tunnelUp = false))
+    }
+
     @Test fun failoverWaitsForWarpAndNeverAbandonsStreamEarly() {
         // Assessment still in flight, or verdict belongs to another link.
-        assertTrue(shouldHoldFailover(true, null, "a", WarpPhase.CHECKING, "a", 0, 0))
-        assertTrue(shouldHoldFailover(true, "b", "a", WarpPhase.NOT_CONNECTED, "a", 0, 0))
-        // Verdict won, but the prepare on the direct path is still current:
-        // hold until the reload revision it was started at is superseded.
-        assertTrue(shouldHoldFailover(true, "a", "a", WarpPhase.CONNECTED, "a", 0, 1))
-        // Nothing prepared for this link yet.
-        assertTrue(shouldHoldFailover(true, "a", "a", WarpPhase.CONNECTED, null, 0, 0))
-        // The connected verdict's prepare already ran: ordinary errors.
-        assertFalse(shouldHoldFailover(true, "a", "a", WarpPhase.CONNECTED, "a", 1, 1))
-        // Verdict settled without WARP: ordinary errors once prepared.
-        assertFalse(shouldHoldFailover(true, "a", "a", WarpPhase.NOT_NEEDED, "a", 0, 0))
-        assertFalse(shouldHoldFailover(true, "a", "a", WarpPhase.NOT_CONNECTED, "a", 0, 0))
+        assertTrue(shouldHoldFailover(true, null, "a", 0, 0))
+        assertTrue(shouldHoldFailover(true, "b", "a", 0, 0))
+        // A requested re-prepare has not landed yet. Covers direct -> WARP
+        // (connected verdict) and the rejected reconnect of a dead tunnel
+        // that reloads direct: the error belongs to the replaced path.
+        assertTrue(shouldHoldFailover(true, "a", "a", 0, 1))
+        // Settled verdict and playback prepared at the latest revision:
+        // ordinary errors, whether that path is WARP or direct.
+        assertFalse(shouldHoldFailover(true, "a", "a", 1, 1))
+        assertFalse(shouldHoldFailover(true, "a", "a", 0, 0))
+        // A prepare that failed leaves the revisions equal: never hold the
+        // error card forever for a path that will not be rebuilt.
+        assertTrue(shouldHoldFailover(true, "a", "a", 1, 2))
+        assertFalse(shouldHoldFailover(true, "a", "a", 2, 2))
         // WARP disabled or blank link: never hold.
-        assertFalse(shouldHoldFailover(false, null, "a", WarpPhase.CHECKING, "a", 0, 0))
-        assertFalse(shouldHoldFailover(true, null, "", WarpPhase.CHECKING, null, 0, 0))
+        assertFalse(shouldHoldFailover(false, null, "a", 0, 0))
+        assertFalse(shouldHoldFailover(true, null, "", 0, 0))
     }
 
     @Test fun headStartIsBoundedButLongEnoughForDnsCheck() {

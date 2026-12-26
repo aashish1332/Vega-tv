@@ -45,6 +45,12 @@ class VideoDnsTuner(
     // A blocking lock (both callers run on IO threads) lets measureResolvers
     // stay a plain blocking call instead of needing runBlocking.
     private val probeLock = ReentrantLock(true)
+    // A tuner belongs to one player session. Closing it on player exit stops
+    // a tune() still finishing on its background thread from pinning a host
+    // after the exit cleanup already cleared the player-scoped answers.
+    private val lifecycle = Any()
+    @Volatile
+    private var closed = false
     // DoH bootstrap for resolver measurement. Short timeouts: a resolver
     // that cannot answer DNS quickly is not useful for deciding whether a
     // video is fast, and must never hold the WARP check hostage.
@@ -70,6 +76,7 @@ class VideoDnsTuner(
      * @return the winning label, "kept", or null when nothing was raced
      */
     fun tune(url: String, sourceFor: (OkHttpClient) -> DataSource): String? {
+        if (closed) return null
         val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return null
         if (host.isBlank()) return null
         raced[host]?.let { return it }
@@ -80,6 +87,7 @@ class VideoDnsTuner(
             val scores = LinkedHashMap<String, Double>()
             val scoreByAddresses = HashMap<String, Double>()
             for ((label, dns) in candidates) {
+                if (closed) return null
                 val addresses = runCatching { dns.lookup(host) }.getOrNull().orEmpty()
                 if (addresses.isEmpty()) continue
                 val key = addresses.mapNotNull { it.hostAddress }.sorted().joinToString(",")
@@ -101,16 +109,31 @@ class VideoDnsTuner(
                 best.value >= baseline * SIGNIFICANT -> best.key
                 else -> "kept"
             }
-            if (winner != "kept") {
-                candidates.firstOrNull { it.first == winner }?.second?.let {
-                    adaptive.pin(host, it)
+            // Pinning and closing are ordered by the same monitor, and the
+            // caller clears AdaptiveDns right after close(): a pin can either
+            // land before close (and be cleared with it) or not at all.
+            synchronized(lifecycle) {
+                if (closed) return null
+                if (winner != "kept") {
+                    candidates.firstOrNull { it.first == winner }?.second?.let {
+                        adaptive.pin(host, it)
+                    }
                 }
+                raced[host] = winner
             }
-            raced[host] = winner
             return winner
         } finally {
             running.remove(host)
         }
+    }
+
+    /**
+     * Ends this tuner's player session: a race still in flight stops before
+     * its next probe and will not pin anything. Call before clearing
+     * AdaptiveDns on player exit.
+     */
+    fun close() {
+        synchronized(lifecycle) { closed = true }
     }
 
     private fun candidates(): List<Pair<String, Dns>> {

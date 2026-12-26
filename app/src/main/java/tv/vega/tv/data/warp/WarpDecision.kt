@@ -64,44 +64,72 @@ const val WARP_PLAYBACK_HEAD_START_MS = 12_000L
  * once WARP is connected. A playback started on WARP must be rebuilt when the
  * tunnel was dropped. Nothing to do when [link] was not prepared yet: the
  * playback effect starts on the final path by itself.
+ *
+ * [preparedOnStaleTunnel] covers the tunnel instance changing under an
+ * already-prepared item: playback prepared through a tunnel that has since
+ * been torn down (for example the previous link's, before this link's own
+ * assessment stopped it) is dead no matter what the new verdict is, even if
+ * the new verdict is also CONNECTED. It only applies when the prepare really
+ * used a tunnel; direct playback is identified by [preparedWithWarp] alone.
  */
 fun warpNeedsPlaybackReload(
     verdict: WarpPhase,
     preparedForLink: String?,
     preparedWithWarp: Boolean,
     link: String,
+    preparedOnStaleTunnel: Boolean = false,
 ): Boolean {
     if (link.isBlank() || preparedForLink != link) return false
+    if (preparedWithWarp && preparedOnStaleTunnel) return true
     return preparedWithWarp != (verdict == WarpPhase.CONNECTED)
 }
 
 /**
- * While WARP is configured and its verdict for [link] is still pending (or a
- * connected verdict has not yet been turned into a WARP playback), a playback
- * error or a slow-buffer failover is the broken direct path talking: it must
- * not abandon the stream WARP is fixing. Once a verdict is settled and
- * playback uses that path, ordinary failover resumes.
+ * True when the settled verdict says playback for [link] is going through
+ * WARP, but the tunnel is no longer up: the system or another VPN took the
+ * VPN interface away behind the player's back, so the verdict is stale and
+ * the badge must not keep claiming "connected".
+ */
+fun warpTunnelDropped(
+    warpConfigured: Boolean,
+    verdictForLink: String?,
+    link: String,
+    phase: WarpPhase?,
+    tunnelUp: Boolean,
+): Boolean =
+    warpConfigured &&
+        link.isNotBlank() &&
+        verdictForLink == link &&
+        phase == WarpPhase.CONNECTED &&
+        !tunnelUp
+
+/**
+ * While WARP is configured and the verdict for [link] is still pending, or a
+ * verdict's re-prepare has been requested but not completed, a playback error
+ * or slow-buffer failover belongs to the path being replaced: it must not
+ * abandon the stream WARP is fixing or about to fix. Once the verdict is
+ * settled and playback for [link] is prepared at the latest [reloadRev],
+ * ordinary failover resumes — including when a connected verdict had to
+ * re-prepare direct because the tunnel was already down (nothing is left for
+ * WARP to switch to).
  *
  * [preparedAtRev] is the reload revision the last successful prepare for
- * [link] was started at, and [reloadRev] the latest one requested. They differ
- * exactly while a connected verdict's re-prepare is still pending. If the
- * re-prepare already ran and the tunnel was not up (so it prepared direct),
- * failover is not held: there is nothing left for WARP to switch to.
+ * [link] started at, and [reloadRev] the latest one requested. They differ
+ * while a requested re-prepare (direct to WARP, or WARP to direct after a
+ * dropped tunnel) has not landed yet. A prepare that failed outright leaves
+ * the revisions equal, so the error is still shown instead of held forever.
  */
 fun shouldHoldFailover(
     warpConfigured: Boolean,
     verdictForLink: String?,
     link: String,
-    phase: WarpPhase?,
-    preparedForLink: String?,
     preparedAtRev: Int,
     reloadRev: Int,
 ): Boolean {
     if (!warpConfigured) return false
     if (link.isBlank()) return false
     if (verdictForLink != link) return true
-    if (phase != WarpPhase.CONNECTED) return false
-    return preparedForLink != link || preparedAtRev != reloadRev
+    return preparedAtRev != reloadRev
 }
 
 /**
