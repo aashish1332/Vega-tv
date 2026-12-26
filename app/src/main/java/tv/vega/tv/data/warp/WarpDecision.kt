@@ -48,6 +48,21 @@ fun shouldRetryWarpOnStall(phase: WarpPhase?): Boolean =
     phase == WarpPhase.NOT_NEEDED || phase == WarpPhase.NOT_CONNECTED
 
 /**
+ * Visibility of the WARP badge in the player. The badge is part of the player
+ * chrome, not a permanent overlay: it appears with the controls and hides with
+ * them, and yields to the menu panel, the auto-next card and a server switch
+ * (the moments the rest of the chrome is withdrawn). WARP state itself is
+ * unaffected; the badge shows its live state again as soon as the chrome is
+ * back.
+ */
+fun shouldShowWarpBadge(
+    showUI: Boolean,
+    menuOpen: Boolean,
+    switching: Boolean,
+    autoNext: Boolean,
+): Boolean = showUI && !menuOpen && !switching && !autoNext
+
+/**
  * How long playback may wait for the first WARP verdict before starting the
  * direct path. It covers measuring resolvers plus a short tunnel proof, not
  * the VPN consent dialog (the user decides how long that stays up): after

@@ -62,12 +62,18 @@ fixes that race and hardens the tunnel lifecycle around it.
   once as soon as that verdict settles without a tunnel. Only a playable link
   is assessed: an unsupported DRM stream stops any previous tunnel and leaves
   a settled badge without sweeping resolvers or asking for VPN consent.
+- **The WARP badge is part of the player chrome** (`shouldShowWarpBadge`): it
+  appears with the controls and disappears with them instead of staying over
+  the picture for the whole film, and yields while the menu panel, a server
+  switch or the auto-next card is up. Focus and the OK-button routing are
+  released when it hides, and the WARP state keeps updating behind it so the
+  live state is shown again as soon as the chrome returns.
 
 ## Verification
 
 - `:app:compileDebugKotlin` - passed
-- `:app:testDebugUnitTest` - 34 tests, 0 failures (AdaptiveDns 7, NetClients 4,
-  WarpDecision 16, WarpProbe 7)
+- `:app:testDebugUnitTest` - 35 tests, 0 failures (AdaptiveDns 7, NetClients 4,
+  WarpDecision 17, WarpProbe 7)
 - `:app:lintDebug` - passed (0 errors, 47 baseline warnings, 6 infos)
 - `:app:assembleDebug` - passed
 - Tunnel datapath (WireGuard handshake, DNS, TLS and HTTPS through the tunnel)
@@ -81,4 +87,4 @@ fixes that race and hardens the tunnel lifecycle around it.
 - `versionCode 33`, `versionName 1.2.21`, minSdk 21, targetSdk 34.
 - Artifact: debug-built `VegaTV-1.2.21.apk` (same signing key as earlier
   releases so installed TVs update in place).
-- SHA-256: `75D58CD56911299EF75F6A166B5B6107DBE444F0612F06F167D137880725F4AA`.
+- SHA-256: `C53463F154C3E3B86D49329C30C6C218F67A83F0D1B14955414B50C8E4BCAD75`.

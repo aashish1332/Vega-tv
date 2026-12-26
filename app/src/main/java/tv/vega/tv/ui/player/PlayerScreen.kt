@@ -143,6 +143,7 @@ import tv.vega.tv.data.warp.nextHlsProbeTarget
 import tv.vega.tv.data.warp.shouldHoldFailover
 import tv.vega.tv.data.warp.shouldKeepWarp
 import tv.vega.tv.data.warp.shouldRetryWarpOnStall
+import tv.vega.tv.data.warp.shouldShowWarpBadge
 import tv.vega.tv.data.warp.shouldTryWarp
 import tv.vega.tv.data.warp.traceSaysWarpOff
 import tv.vega.tv.data.warp.warpNeedsPlaybackReload
@@ -2333,11 +2334,20 @@ private fun PlayerChrome(
     // A counter, not a boolean: while focus moves between regions, one fires
     // "lost" and another fires "gained", and only the running total is stable.
     var controlFocusCount by remember { mutableIntStateOf(0) }
-    // The WARP retry badge sits outside those three rows, but while it holds
-    // focus OK must reach its onClick instead of toggling playback.
+    // The WARP badge is part of the chrome: it appears and hides with it and
+    // yields to the menu, a server switch and the auto-next card. While it is
+    // shown and holds focus, OK must reach its onClick instead of toggling
+    // playback.
+    val showWarpBadge = shouldShowWarpBadge(
+        showUI = showUI,
+        menuOpen = menuOpen,
+        switching = switching != null,
+        autoNext = autoNextLeft != null,
+    )
     var warpFocused by remember { mutableStateOf(false) }
-    LaunchedEffect(onWarpTap == null) {
-        if (onWarpTap == null) warpFocused = false
+    LaunchedEffect(showWarpBadge, onWarpTap == null) {
+        // A hidden or non-retryable badge must never keep OK routed to it.
+        if (!showWarpBadge || onWarpTap == null) warpFocused = false
     }
 
     LaunchedEffect(showUI, menuOpen, switching, hasMedia) {
@@ -2573,24 +2583,29 @@ private fun PlayerChrome(
             )
         }
 
-        // Live WARP state, permanently visible: the tunnel belongs to this
-        // player, so the viewer can always tell whether it is on, being
-        // checked, or off — without opening a panel or waiting for a stall.
-        // Sits below the top bar so it never covers the title or server tag.
-        WarpBadge(
-            state = warpUi,
-            onTap = onWarpTap?.let { retry ->
-                {
-                    retry()
-                    // Retrying removes the badge's focusability; hand focus
-                    // back to play/pause so the remote is never left with no
-                    // focus target until the chrome hides.
-                    runCatching { playFocus.requestFocus() }
-                }
-            },
-            onFocusChanged = { warpFocused = it },
-            modifier = Modifier.align(Alignment.TopEnd).padding(top = 84.dp, end = 24.dp),
-        )
+        // Live WARP state, shown with the chrome: the tunnel belongs to this
+        // player, so whenever the controls are up the viewer can tell whether
+        // it is on, being checked, or off - without opening a panel or waiting
+        // for a stall. It hides with the auto-hidden chrome instead of
+        // sitting over the picture for the whole film; the state itself keeps
+        // updating behind it. Sits below the top bar so it never covers the
+        // title or server tag.
+        if (showWarpBadge) {
+            WarpBadge(
+                state = warpUi,
+                onTap = onWarpTap?.let { retry ->
+                    {
+                        retry()
+                        // Retrying removes the badge's focusability; hand focus
+                        // back to play/pause so the remote is never left with no
+                        // focus target until the chrome hides.
+                        runCatching { playFocus.requestFocus() }
+                    }
+                },
+                onFocusChanged = { warpFocused = it },
+                modifier = Modifier.align(Alignment.TopEnd).padding(top = 84.dp, end = 24.dp),
+            )
+        }
 
         if (showUI && !menuOpen && autoNextLeft == null && switching == null) {
             PlayerTopBar(
@@ -2729,9 +2744,10 @@ private fun skipLabel(title: String): String {
 
 /** Top row: exit, what is playing, and which server is carrying it. */
 /**
- * Always-on WARP state pill. Drawn outside the chrome so it survives the idle
- * hide, buffering and menus; focusable/clickable only when [onTap] retries a
- * failed or denied attempt, so touch and a TV remote's OK button both work.
+ * WARP state pill, shown as part of the player chrome (see
+ * [shouldShowWarpBadge]): it is up whenever the controls are up and hides
+ * with them. Focusable/clickable only when [onTap] retries a failed or denied
+ * attempt, so touch and a TV remote's OK button both work.
  */
 @Composable
 private fun WarpBadge(

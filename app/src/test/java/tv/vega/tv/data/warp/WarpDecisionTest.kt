@@ -159,4 +159,18 @@ class WarpDecisionTest {
         assertEquals("WARP: checking stream…", WarpUiState(WarpPhase.CHECKING, "").label)
         assertEquals("WARP: connecting…", WarpUiState(WarpPhase.CONNECTING, "").label)
     }
+
+    @Test fun badgeIsPartOfTheChromeAndHidesWithIt() {
+        // Controls up: the live WARP state is visible.
+        assertTrue(shouldShowWarpBadge(showUI = true, menuOpen = false, switching = false, autoNext = false))
+        // Chrome auto-hidden: the badge disappears with the rest of the UI
+        // instead of sitting over the picture for the whole film.
+        assertFalse(shouldShowWarpBadge(showUI = false, menuOpen = false, switching = false, autoNext = false))
+        // The menu panel, a server switch and the auto-next card withdraw the
+        // normal chrome, so the badge yields to them too.
+        assertFalse(shouldShowWarpBadge(showUI = true, menuOpen = true, switching = false, autoNext = false))
+        assertFalse(shouldShowWarpBadge(showUI = true, menuOpen = false, switching = true, autoNext = false))
+        assertFalse(shouldShowWarpBadge(showUI = true, menuOpen = false, switching = false, autoNext = true))
+        assertFalse(shouldShowWarpBadge(showUI = false, menuOpen = false, switching = false, autoNext = true))
+    }
 }
