@@ -160,7 +160,12 @@ class ExtensionsViewModel : ViewModel() {
                     isNewerProviderVersion(a.version, i.version)
             }
         }.map { "${it.source.author}:${it.value}" }.toSet()
-        return ExtData(sources, activeAuthor, installed, avail, pm.store.activeRef(), upd)
+        // Resolve through active() rather than reading the raw key: if the
+        // stored ref went stale (provider removed/blocked, or never written),
+        // this repairs it and the ACTIVE badge lands on the provider requests
+        // will actually use.
+        val activeRef = pm.active()?.let { "${it.ext.source.author}:${it.ext.value}" }.orEmpty()
+        return ExtData(sources, activeAuthor, installed, avail, activeRef, upd)
     }
 
     fun selectSource(author: String) {

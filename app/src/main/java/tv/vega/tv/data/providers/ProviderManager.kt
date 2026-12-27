@@ -70,6 +70,14 @@ class ProviderManager(appContext: Context) {
     val js = ProviderJs(ctx)
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
+    /**
+     * Serialises active-provider reads/repairs with explicit activations.
+     * Without this, two concurrent `active()` calls after a stale ref could
+     * interleave a repair with the user tapping a different provider, and the
+     * later write would win even though the user chose after the repair ran.
+     */
+    private val activeLock = Mutex()
+
     data class Active(val ext: ProviderExtension, val source: ProviderSource)
 
     /**
@@ -198,19 +206,65 @@ class ProviderManager(appContext: Context) {
         return false
     }
 
-    suspend fun active(): Active? = withContext(Dispatchers.IO) {
-        val ref = store.activeRef() ?: return@withContext null
+    /**
+     * The provider requests resolve against.
+     *
+     * A missing or stale persisted `active_provider_ref` used to make this
+     * return null even while providers were installed and Home was rendering
+     * their feeds. Every card tap then failed with "No provider" before any
+     * provider code ran. Recovery: keep the stored choice when it still names
+     * an installed provider; otherwise repair it to the first usable installed
+     * provider and persist the repair so the Providers screen agrees.
+     */
+    suspend fun active(): Active? = activeLock.withLock {
+        withContext(Dispatchers.IO) { resolveActiveLocked() }
+    }
+
+    /** Caller must hold [activeLock]. */
+    private suspend fun resolveActiveLocked(): Active? {
         val installed = ProviderPolicy.filter(store.installed())
-        val ext = installed.firstOrNull { "${it.source.author}:${it.value}" == ref }
-            ?: return@withContext null
-        val src = store.sources().firstOrNull { it.author == ext.source.author }
-            ?: return@withContext null
-        Active(ext, src)
+        if (installed.isEmpty()) return null
+        val sources = store.sources()
+        // Installed entries whose source exists, or can be restored from the
+        // source URL stamped on the extension, are the ones Home can actually
+        // render. Resolving against only those keeps the active provider and
+        // the visible feed in agreement.
+        fun sourceUsable(ext: ProviderExtension): Boolean =
+            ext.value.isNotBlank() &&
+                ext.source.author.isNotBlank() &&
+                (sources.any { it.author == ext.source.author } ||
+                    ext.source.url.trim().let {
+                        it.startsWith("https://") || it.startsWith("http://")
+                    })
+        val usable = installed.filter(::sourceUsable)
+        if (usable.isEmpty()) return null
+        val refs = usable.map { "${it.source.author}:${it.value}" }
+        val persisted = store.activeRef()
+        val resolvedRef = ActiveProviderResolver.resolve(persisted, refs) ?: return null
+        val ext = usable.first { "${it.source.author}:${it.value}" == resolvedRef }
+        var src = sources.firstOrNull { it.author == ext.source.author }
+        if (src == null) {
+            val url = ext.source.url.trim().trimEnd('/')
+            runCatching { store.addSource(ext.source.author, url) }
+            src = runCatching {
+                store.sources().firstOrNull { it.author == ext.source.author }
+            }.getOrNull() ?: ProviderSource(author = ext.source.author, url = url)
+            Log.w(TAG, "Restored missing source ${ext.source.author} from installed ${ext.value}")
+        }
+        if (ActiveProviderResolver.needsRepair(persisted, resolvedRef)) {
+            Log.w(TAG, "Repaired active provider ref '$persisted' -> '$resolvedRef'")
+            runCatching { store.setActiveRef(resolvedRef) }
+        }
+        return Active(ext, src)
     }
 
     suspend fun setActive(ext: ProviderExtension) {
         if (ProviderPolicy.isBlocked(ext)) return
-        store.setActiveRef("${ext.source.author}:${ext.value}")
+        activeLock.withLock {
+            withContext(Dispatchers.IO) {
+                store.setActiveRef("${ext.source.author}:${ext.value}")
+            }
+        }
     }
 
     /**
@@ -222,13 +276,15 @@ class ProviderManager(appContext: Context) {
      * returned a *different* title's detail page. No-op when [ref] is blank or
      * its provider is not installed.
      */
-    suspend fun activate(ref: String) = withContext(Dispatchers.IO) {
-        if (ref.isBlank()) return@withContext
-        val installed = ProviderPolicy.filter(store.installed())
-        val ext = installed.firstOrNull { "${it.source.author}:${it.value}" == ref }
-            ?: installed.firstOrNull { it.value == ref }
-            ?: return@withContext
-        store.setActiveRef("${ext.source.author}:${ext.value}")
+    suspend fun activate(ref: String) = activeLock.withLock {
+        withContext(Dispatchers.IO) {
+            if (ref.isBlank()) return@withContext
+            val installed = ProviderPolicy.filter(store.installed())
+            val ext = installed.firstOrNull { "${it.source.author}:${it.value}" == ref }
+                ?: installed.firstOrNull { it.value == ref }
+                ?: return@withContext
+            store.setActiveRef("${ext.source.author}:${ext.value}")
+        }
     }
 
     /** Every installed provider (the sidebar lists them for switching). */

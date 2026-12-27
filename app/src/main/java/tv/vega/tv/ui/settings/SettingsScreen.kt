@@ -587,6 +587,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 val lastPlayback = remember(diagRev) { DiagLog.read(ctx, DiagLog.LAST_PLAYBACK) }
                 val lastCrash = remember(diagRev) { DiagLog.read(ctx, DiagLog.LAST_CRASH) }
                 val lastWarp = remember(diagRev) { DiagLog.read(ctx, DiagLog.LAST_WARP) }
+                val lastDetail = remember(diagRev) { DiagLog.read(ctx, DiagLog.LAST_DETAIL) }
                 Text(
                     "Last playback:\n${lastPlayback ?: "—"}",
                     style = MaterialTheme.typography.bodySmall,
@@ -594,6 +595,11 @@ fun SettingsScreen(onBack: () -> Unit) {
                 )
                 Text(
                     "Last WARP session:\n${lastWarp ?: "—"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "Last title load failure:\n${lastDetail ?: "none"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -606,6 +612,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     DiagLog.clear(ctx, DiagLog.LAST_CRASH)
                     DiagLog.clear(ctx, DiagLog.LAST_PLAYBACK)
                     DiagLog.clear(ctx, DiagLog.LAST_WARP)
+                    DiagLog.clear(ctx, DiagLog.LAST_DETAIL)
                     diagRev++
                 }) { Text("Clear diagnostics") }
             }

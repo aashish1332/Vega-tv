@@ -11,8 +11,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import tv.vega.tv.data.ServiceLocator
+import tv.vega.tv.data.diag.DiagLog
 import tv.vega.tv.data.model.EpisodeItem
 import tv.vega.tv.data.model.VegaInfo
+import tv.vega.tv.data.providers.isTimeoutFailure
 import tv.vega.tv.data.providers.readableProviderError
 import tv.vega.tv.player.PlaybackSession
 import tv.vega.tv.player.qualityScore
@@ -99,6 +101,9 @@ class DetailViewModel : ViewModel() {
      */
     private var loadJob: Job? = null
 
+    /** Distinguishes the newest load from a superseded one still unwinding. */
+    private var loadSeq = 0L
+
     /**
      * Stop a load the viewer has moved on from. Called right before playback:
      * a show's season resolution can take seconds after the detail page is
@@ -117,15 +122,27 @@ class DetailViewModel : ViewModel() {
         // and reading it later would load the other title's page.
         val link = PlaybackSession.pendingLink
         val providerRef = PlaybackSession.pendingProvider
+        val seq = ++loadSeq
         loadJob = viewModelScope.launch {
             _state.value = UiState.Loading
             if (link.isBlank()) {
                 _state.value = UiState.Error("Nothing selected")
                 return@launch
             }
+            // Snapshot before activating/resolving so a failure report shows the
+            // persisted provider state the user actually had.
+            val stateBefore = runCatching {
+                val pm = ServiceLocator.providers
+                Triple(
+                    pm.store.activeRef(),
+                    pm.installed().map { "${it.source.author}:${it.value}" },
+                    pm.active()?.let { "${it.ext.source.author}:${it.ext.value}" },
+                )
+            }.getOrNull()
             runCatching {
-                // The link belongs to the provider it was listed under, which
-                // on a mixed Home page is not necessarily the active one.
+                // The link belongs to the provider it was listed under. Single-
+                // provider rows carry their ref too now, so this repairs a
+                // missing/stale active record in addition to mixed views.
                 if (providerRef.isNotBlank()) runCatching {
                     ServiceLocator.providers.activate(providerRef)
                 }
@@ -338,14 +355,27 @@ class DetailViewModel : ViewModel() {
                 jobs.awaitAll()
                 DetailData(enriched, resolved.toList(), groups)
             }.onSuccess { st ->
+                if (seq != loadSeq) return@launch
                 // The progressive publish above already drew this; re-emitting is
                 // harmless and covers the case where nothing was in flight.
                 _state.value = UiState.Success(st)
             }
                 .onFailure { e ->
                     // A cancelled load is the user having moved on, not a
-                    // failure to report — see the same guard in SearchViewModel.
-                    if (e is CancellationException) return@launch
+                    // failure to report. A sandbox timeout is also a
+                    // CancellationException, but it is a real provider failure:
+                    // swallowing it left the screen on Loading forever.
+                    if (e is CancellationException && !isTimeoutFailure(e)) return@launch
+                    if (seq != loadSeq) return@launch
+                    // Detail failures used to be invisible everywhere on the
+                    // device. Record the provider state and exception chain so
+                    // Settings > Diagnostics can show them.
+                    runCatching {
+                        DiagLog.noteDetail(
+                            ServiceLocator.appContext,
+                            failureReport(e, link, providerRef, stateBefore),
+                        )
+                    }
                     if (e is tv.vega.tv.data.providers.ProviderManager.WafRequired) {
                         _wafUrl.value = e.url.ifBlank { null }
                         _state.value = UiState.Error("Challenge required at ${e.host.ifBlank { "provider" }}")
@@ -356,5 +386,46 @@ class DetailViewModel : ViewModel() {
                     }
                 }
         }
+    }
+
+    /**
+     * One-screen forensic summary for a failed detail load: what was asked,
+     * which provider identity was stored/resolved before and after, and what
+     * the sandbox last said. Written to [DiagLog.LAST_DETAIL].
+     */
+    private suspend fun failureReport(
+        e: Throwable,
+        link: String,
+        providerRef: String,
+        before: Triple<String?, List<String>, String?>?,
+    ): String {
+        val pm = ServiceLocator.providers
+        val storedAfter = runCatching { pm.store.activeRef() }.getOrNull()
+        val activeAfter = runCatching { pm.active() }.getOrNull()
+            ?.let { "${it.ext.source.author}:${it.ext.value}" }
+        val installedAfter = runCatching {
+            pm.installed().map { "${it.source.author}:${it.value}" }
+        }.getOrNull()
+        val causes = generateSequence(e) { it.cause }.take(6).joinToString(" <- ") {
+            "${it.javaClass.name}: ${(it.message ?: "").take(200)}"
+        }
+        val jsTrace = pm.js.traceSnapshot().takeLast(6).joinToString(" | ") { it.take(180) }
+        return buildString {
+            appendLine("stage=detail.load")
+            appendLine("error=$causes")
+            appendLine("link=${link.take(180)}")
+            appendLine("pendingProvider=${providerRef.ifBlank { "(blank)" }}")
+            appendLine(
+                "persistedActiveRef(before)=" +
+                    (before?.let { it.first ?: "(none)" } ?: "(unread)"),
+            )
+            appendLine("installed(before)=${before?.second?.joinToString().orEmpty().ifBlank { "(none)" }}")
+            appendLine("resolvedActive(before)=${before?.let { it.third ?: "(none)" } ?: "(unread)"}")
+            appendLine("persistedActiveRef(after)=${storedAfter ?: "(none)"}")
+            appendLine("installed(after)=${installedAfter?.joinToString().orEmpty().ifBlank { "(none)" }}")
+            appendLine("resolvedActive(after)=${activeAfter ?: "(none)"}")
+            appendLine("js.lastError=${pm.js.lastError ?: "(none)"}")
+            if (jsTrace.isNotBlank()) appendLine("js.trace=${jsTrace.take(600)}")
+        }.trim().take(1_900)
     }
 }

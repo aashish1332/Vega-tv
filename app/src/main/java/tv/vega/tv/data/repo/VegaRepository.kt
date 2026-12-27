@@ -199,7 +199,11 @@ class VegaRepository(
                     filter = c.filter,
                     posts = unique,
                     error = error,
-                    providerRef = if (mixing) ref else "",
+                    // Always stamp the origin, including single-provider views. Blank refs
+                    // left Detail depending on a separate "active provider" record that
+                    // could be missing or stale; carrying the ref lets every card point
+                    // the app at the provider that actually listed it.
+                    providerRef = ref,
                 )
                 onPartial?.invoke(CatalogResult(rows = rows.toList()))
             }

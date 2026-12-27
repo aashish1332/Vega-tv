@@ -528,7 +528,7 @@ return JSON.stringify({catalog:out.catalog,genres:out.genres,catalogType:out.cat
                     // screen. The realm is left as it is: the next invoke resets
                     // it in-page anyway, and an orphaned JS result is dropped by
                     // its invokeId.
-                    trace("invoke cancelled: $exportName")
+                    trace("invoke cancelled: $exportName (${e.javaClass.simpleName}: ${e.message})")
                     throw e
                 } catch (e: Exception) {
                     // Force a fresh realm next time so a stuck provider can't wedge us.
@@ -595,16 +595,27 @@ return JSON.stringify({catalog:out.catalog,genres:out.genres,catalogType:out.cat
      */
     private suspend fun refreshBaseUrls(bridge: ProviderHttp) {
         if (bridge.baseUrlCache.expiresAt > System.currentTimeMillis()) return
-        val body = runCatching {
-            val req = okhttp3.Request.Builder()
-                .url("$URLS_JSON_URL?t=${System.currentTimeMillis()}")
-                .header("Cache-Control", "max-age=3600")
-                .build()
-            NetClients.http.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) error("urls.json HTTP ${r.code}")
-                r.body?.string().orEmpty()
-            }
-        }.getOrNull() ?: return
+        // This does a blocking OkHttp call. It used to run on the caller's
+        // dispatcher, which for Detail is Main, so a slow DNS/DoH lookup for a
+        // release URL froze the TV before the provider module even started.
+        // The bridge answers getBaseUrl from memory, so loading the map here,
+        // off the UI thread, is always safe.
+        val body = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val req = okhttp3.Request.Builder()
+                    .url("$URLS_JSON_URL?t=${System.currentTimeMillis()}")
+                    .header("Cache-Control", "max-age=3600")
+                    .build()
+                val call = NetClients.http.newCall(req)
+                // The URL map is only an optimisation; a slow CDN must not
+                // hold every provider invoke behind it.
+                call.timeout().timeout(4_000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                call.execute().use { r ->
+                    if (!r.isSuccessful) error("urls.json HTTP ${r.code}")
+                    r.body?.string().orEmpty()
+                }
+            }.getOrNull()
+        } ?: return
         val obj = runCatching { org.json.JSONObject(body) }.getOrNull() ?: return
         val map = mutableMapOf<String, String>()
         val keys = obj.keys()

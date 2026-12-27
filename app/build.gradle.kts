@@ -13,8 +13,8 @@ android {
         applicationId = "tv.vega.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 33
-        versionName = "1.2.21"
+        versionCode = 34
+        versionName = "1.2.22"
     }
 
     buildTypes {
