@@ -60,10 +60,16 @@ object WarpApi {
             val addresses = config.getJSONObject("interface").getJSONObject("addresses")
             val peer = config.getJSONArray("peers").getJSONObject(0)
             val endpoint = peer.getJSONObject("endpoint")
-            val host = endpoint.optString("host").ifBlank {
-                val v4 = endpoint.optString("v4").substringBeforeLast(':')
-                val port = endpoint.optJSONArray("ports")?.optInt(0) ?: 2408
-                "$v4:$port"
+            val v4 = endpoint.optString("v4")
+            val v6 = endpoint.optString("v6")
+            val declaredHost = endpoint.optString("host").takeIf { it.isNotBlank() }
+            val ports = endpoint.optJSONArray("ports")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i -> arr.optInt(i).takeIf { it in 1..65535 } }
+            }.orEmpty()
+            val host = declaredHost ?: run {
+                val fallbackV4 = v4.substringBefore(':').ifBlank { "engage.cloudflareclient.com" }
+                val port = ports.firstOrNull() ?: 2408
+                "$fallbackV4:$port"
             }
             WarpConfig(
                 privateKey = keys.privateKey.toBase64(),
@@ -71,6 +77,7 @@ object WarpApi {
                 addressV6 = addresses.optString("v6"),
                 peerPublicKey = peer.getString("public_key"),
                 endpoint = host,
+                meta = WarpMeta(registered = warpRegisteredEndpoints(v4, v6, declaredHost, ports)),
             )
         }
     }.getOrNull()

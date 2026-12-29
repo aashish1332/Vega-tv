@@ -121,6 +121,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -133,8 +134,13 @@ import tv.vega.tv.data.net.NetClients
 import tv.vega.tv.data.net.VideoDnsTuner
 import tv.vega.tv.data.warp.WARP_PLAYBACK_HEAD_START_MS
 import tv.vega.tv.data.warp.WARP_SLOW_KBPS
+import tv.vega.tv.data.warp.WarpEndpoint
+import tv.vega.tv.data.warp.WarpMeta
 import tv.vega.tv.data.warp.WarpPhase
+import tv.vega.tv.data.warp.WarpPreflight
 import tv.vega.tv.data.warp.WarpSession
+import tv.vega.tv.data.warp.warpCandidatePlan
+import tv.vega.tv.data.warp.warpEndpointsToTry
 import tv.vega.tv.data.warp.WarpUiState
 import tv.vega.tv.data.warp.fetchExitTrace
 import tv.vega.tv.data.warp.formatDnsSpeeds
@@ -330,6 +336,8 @@ fun PlayerScreen(
         .collectAsStateWithLifecycle(initialValue = false)
     val warpIni by ServiceLocator.settings.warpConfig
         .collectAsStateWithLifecycle(initialValue = "")
+    val warpMetaRaw by ServiceLocator.settings.warpMeta
+        .collectAsStateWithLifecycle(initialValue = "")
     val warpAuto by ServiceLocator.settings.warpAuto
         .collectAsStateWithLifecycle(initialValue = true)
     val focusManager = LocalFocusManager.current
@@ -374,6 +382,12 @@ fun PlayerScreen(
     var tunnelStoppedRev by remember { mutableIntStateOf(0) }
     // [tunnelStoppedRev] at the last successful prepare.
     var preparedTunnelRev by remember { mutableIntStateOf(0) }
+    // Monotonic id of the WARP assessment that currently owns tunnel teardown,
+    // bumped every time a tunnel is torn down. A cancelled assessment can still
+    // be finishing a blocking probe/start (withContext waits for its IO block),
+    // and its finally must not stop the tunnel a newer assessment has already
+    // brought up for another link.
+    val warpAssessmentGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
     // Link whose first prepare is deliberately waiting for a WARP verdict
     // (bounded head start), so the stage can show a spinner instead of black.
     // A link rather than a boolean, and never reset from a cancelled effect's
@@ -583,7 +597,11 @@ fun PlayerScreen(
     }
 
     /** Reads up to [WARP_PROBE_BYTES] from an open source, then closes it. */
-    fun measureSource(source: DataSource, maxMs: Long = WARP_PROBE_MAX_MS): Double {
+    fun measureSource(
+        source: DataSource,
+        maxMs: Long = WARP_PROBE_MAX_MS,
+        onError: (Throwable) -> Unit = {},
+    ): Double {
         return try {
             val buffer = ByteArray(32 * 1024)
             var total = 0L
@@ -597,7 +615,8 @@ fun PlayerScreen(
             }
             val ms = (System.nanoTime() - start) / 1_000_000.0
             if (ms <= 0.0) 0.0 else total / ms
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            onError(t)
             0.0
         } finally {
             runCatching { source.close() }
@@ -617,6 +636,7 @@ fun PlayerScreen(
         link: String,
         client: okhttp3.OkHttpClient = probeClient,
         maxMs: Long = WARP_PROBE_MAX_MS,
+        onError: (Throwable) -> Unit = {},
     ): Double {
         val factory = tv.vega.tv.player.RangeFallbackDataSource.Factory(mediaFactory(client))
         val started = System.nanoTime()
@@ -634,8 +654,9 @@ fun PlayerScreen(
                         .setLength(WARP_PROBE_BYTES)
                         .build(),
                 )
-                measureSource(source, left)
-            } catch (_: Throwable) {
+                measureSource(source, left, onError)
+            } catch (t: Throwable) {
+                onError(t)
                 runCatching { source.close() }
                 0.0
             }
@@ -659,7 +680,7 @@ fun PlayerScreen(
                 } finally {
                     runCatching { source.close() }
                 }
-            }.getOrNull() ?: return 0.0
+            }.onFailure(onError).getOrNull() ?: return 0.0
             val next = nextHlsProbeTarget(url, playlist) ?: return 0.0
             url = next.url
             if (!next.playlist) return bytesFrom(url)
@@ -787,6 +808,8 @@ fun PlayerScreen(
     // tunnel-prepared playback stale (withContext throws on cancellation
     // before code after it would run).
     suspend fun stopTunnelAndInvalidate() {
+        // Any teardown supersedes earlier assessments' claim on the tunnel.
+        warpAssessmentGen.incrementAndGet()
         withContext(NonCancellable) {
             withContext(Dispatchers.IO) {
                 WarpSession.stop()
@@ -794,6 +817,13 @@ fun PlayerScreen(
             }
             tunnelStoppedRev++
         }
+    }
+    /**
+     * Teardown for an assessment's finally block: only while no newer
+     * assessment or teardown has taken over the tunnel.
+     */
+    suspend fun stopTunnelIfCurrent(gen: Int) {
+        if (warpAssessmentGen.get() == gen) stopTunnelAndInvalidate()
     }
     DisposableEffect(Unit) {
         PlaybackSession.playerActive = true
@@ -812,7 +842,10 @@ fun PlayerScreen(
             NetClients.adaptiveDns.clear()
             // The VPN is player-scoped: leaving the player always drops it.
             // Pool eviction is quick; backend teardown blocks, so it runs on
-            // WarpSession's own worker instead of the main thread.
+            // WarpSession's own worker instead of the main thread. Bumping the
+            // generation also stops any winding-down assessment from touching
+            // the tunnel.
+            warpAssessmentGen.incrementAndGet()
             evictPlayerPools.run()
             WarpSession.stopAsync()
         }
@@ -1885,6 +1918,9 @@ fun PlayerScreen(
         // link is measured or prepared; stopping bumps the tunnel generation
         // so a prepare that raced in through the old tunnel is known stale.
         stopTunnelAndInvalidate()
+        // From here until the loop's own teardown, this assessment owns the
+        // tunnel: a cancelled run may only stop it while this id is current.
+        var myGen = warpAssessmentGen.get()
         dataSourceWith(cur.headers)
         // Once one resolver proves the stream is fast, WARP is ruled out:
         // stop measuring instead of probing the remaining resolvers too.
@@ -1930,63 +1966,192 @@ fun PlayerScreen(
             }
         }
         warpUi = WarpUiState(WarpPhase.CONNECTING, "direct is slow · $dnsText")
+        // One-line exception summary for the badge/diagnostics, e.g.
+        // "ConnectException: Failed to connect ..." trimmed to 64 chars.
+        fun brief(t: Throwable?): String {
+            if (t == null) return ""
+            val root = generateSequence(t) { it.cause }.last()
+            val text = root.message?.takeIf { it.isNotBlank() }
+            val name = root.javaClass.simpleName.ifBlank { root.javaClass.name.substringAfterLast('.') }
+            return (if (text != null) "$name: $text" else name)
+                .replace('\n', ' ').replace('\r', ' ').trim().take(64)
+        }
         var keep = false
+        var chosen: WarpEndpoint? = null
+        var attempts = 0
+        var verifiedCount = 0
+        var probes = 0
+        var trace: String? = null
+        var traceError: String? = null
+        var warpKbps = 0.0
+        var probeError: String? = null
+        var failureWhy: String? = null
+        var startErrors = ""
+        var triedLabels = ""
+        val rejections = ArrayList<String>()
         try {
-            val startError = withContext(Dispatchers.IO) {
-                runCatching { WarpSession.start(ctx, warpIni) }.exceptionOrNull()
-            }
-            if (startError != null) {
-                val rawWhy = startError.message ?: startError.javaClass.simpleName
-                val why = rawWhy.replace('\n', ' ').replace('\r', ' ').trim().take(48).ifBlank { "unknown error" }
-                warpUi = WarpUiState(WarpPhase.NOT_CONNECTED, "could not start · $why — tap / OK to retry")
-                Log.i("VegaWarp", "start failed: $why")
-                DiagLog.noteWarp(ctx, "slow everywhere: $dnsText\nstart failed: $why")
-                warpForLink = cur.link
-                reloadIfPathChanged(cur.link)
-                return@LaunchedEffect
-            }
-            // New sockets must be opened through the tunnel before we judge
-            // it: pooled direct sockets would otherwise keep carrying playback
-            // around the VPN while the probe measured WARP.
-            withContext(Dispatchers.IO) { evictPlayerPools.run() }
-            // Prove the tunnel carries our traffic and beats the best direct path.
-            val trace = withContext(Dispatchers.IO) {
-                runCatching { fetchExitTrace() }.getOrNull()
-            }
-            val warpOff = traceSaysWarpOff(trace)
-            val warpKbps = if (warpOff) 0.0 else withContext(Dispatchers.IO) {
-                runCatching { probePath(cur.link, probeClient) }.getOrDefault(0.0)
-            }
-            val warpUp = WarpSession.isUp
-            val faster = shouldKeepWarp(bestDirect, warpKbps)
-            keep = warpKbps > 0.0 && warpUp && !warpOff && faster
-            val why = when {
-                warpOff -> "exit node reports warp=off"
-                warpKbps <= 0.0 -> "stream unreachable through WARP"
-                !warpUp -> "tunnel went down"
-                else -> "direct ${bestDirect.toInt()} vs WARP ${warpKbps.toInt()} KB/s"
-            }
-            warpUi = if (keep) {
-                WarpUiState(WarpPhase.CONNECTED, "direct ${bestDirect.toInt()} → WARP ${warpKbps.toInt()} KB/s")
+            val meta = WarpMeta.decode(warpMetaRaw)
+            val keys = WarpSession.handshakeKeys(warpIni)
+            val persisted = WarpSession.persistedEndpoint(warpIni)
+            val plan = warpCandidatePlan(meta, persisted)
+            // A WireGuard handshake preflight finds edges that are reachable
+            // on this network right now. The registered hostname names one
+            // fixed anycast edge; if that edge (or UDP 2408) is filtered, a
+            // tunnel started against it comes "up" with no data path.
+            val preflight = if (keys != null) {
+                warpUi = WarpUiState(WarpPhase.CONNECTING, "finding a reachable WARP edge.")
+                withContext(Dispatchers.IO) {
+                    runCatching { WarpPreflight.findVerified(meta, persisted, keys) }
+                        .getOrElse { err ->
+                            Log.w("VegaWarp", "preflight failed", err)
+                            WarpPreflight.Result(emptyList(), 0, brief(err))
+                        }
+                }
             } else {
-                WarpUiState(WarpPhase.NOT_CONNECTED, "WARP not used: $why — tap / OK to retry")
+                WarpPreflight.Result(emptyList(), 0, "profile keys unreadable")
             }
-            val verdict = if (keep) "keep" else "stop ($why)"
+            verifiedCount = preflight.verified.size
+            probes = preflight.attempts
+            Log.i(
+                "VegaWarp",
+                "preflight: $verifiedCount verified of $probes: " +
+                    preflight.verified.joinToString(", ") { it.label() } +
+                    (preflight.failed?.let { " ($it)" } ?: ""),
+            )
+            val toTry = warpEndpointsToTry(plan, preflight.verified)
+            // Each rejected or failed trial tears its tunnel down before
+            // continuing (below), so the tunnel is never up between attempts;
+            // reaching the next iteration means the previous one cleaned up.
+            for ((index, ep) in toTry.withIndex()) {
+                ensureActive()
+                attempts = index + 1
+                triedLabels = if (triedLabels.isBlank()) ep.label() else "$triedLabels, ${ep.label()}"
+                warpUi = WarpUiState(
+                    WarpPhase.CONNECTING,
+                    "trying WARP edge ${ep.label()} ($attempts/${toTry.size}).",
+                )
+                val startError = withContext(Dispatchers.IO) {
+                    runCatching { WarpSession.start(ctx, warpIni, ep.label()) }.exceptionOrNull()
+                }
+                if (startError != null) {
+                    val why = brief(startError)
+                    Log.i("VegaWarp", "start failed on ${ep.label()}: $why")
+                    startErrors = if (startErrors.isBlank()) "${ep.label()}: $why" else "$startErrors; ${ep.label()}: $why"
+                    failureWhy = "could not start $why"
+                    // A start failure comes from VpnService consent/state or
+                    // the profile itself; another edge would fail the same way.
+                    // The finally block tears down whatever the attempt left.
+                    break
+                }
+                // New sockets must be opened through the tunnel before we
+                // judge it: pooled direct sockets would otherwise keep
+                // carrying playback around the VPN while the probe measured
+                // WARP.
+                withContext(Dispatchers.IO) { evictPlayerPools.run() }
+                // Prove the tunnel carries our traffic and beats the best
+                // direct path.
+                val traceRun = withContext(Dispatchers.IO) {
+                    runCatching { fetchExitTrace() }
+                }
+                trace = traceRun.getOrNull()
+                traceError = traceRun.exceptionOrNull()?.let { brief(it) }
+                val warpOff = traceSaysWarpOff(trace)
+                probeError = null
+                warpKbps = if (warpOff) 0.0 else withContext(Dispatchers.IO) {
+                    runCatching {
+                        probePath(cur.link, probeClient, onError = { err -> probeError = brief(err) })
+                    }.getOrElse { err ->
+                        probeError = brief(err)
+                        0.0
+                    }
+                }
+                val warpUp = WarpSession.isUp
+                val faster = shouldKeepWarp(bestDirect, warpKbps)
+                keep = warpKbps > 0.0 && warpUp && !warpOff && faster
+                if (keep) {
+                    chosen = ep
+                    break
+                }
+                failureWhy = when {
+                    !warpUp -> "tunnel went down"
+                    warpOff -> "exit node reports warp=off"
+                    // Keep the badge short enough that the retry hint is
+                    // never ellipsized; the exact exception goes to DiagLog.
+                    warpKbps <= 0.0 -> "stream unreachable through WARP"
+                    else -> "direct ${bestDirect.toInt()} vs WARP ${warpKbps.toInt()} KB/s"
+                }
+                Log.i("VegaWarp", "WARP edge ${ep.label()} rejected: $failureWhy")
+                rejections.add(
+                    "${ep.label()}: $failureWhy" +
+                        if (warpKbps <= 0.0 && !warpOff) {
+                            " [trace=${trace ?: traceError ?: "none"}; probe=${probeError ?: "none"}]"
+                        } else {
+                            ""
+                        },
+                )
+                if (index < toTry.lastIndex) {
+                    warpUi = WarpUiState(
+                        WarpPhase.CONNECTING,
+                        "WARP edge ${ep.label()} rejected; trying next.",
+                    )
+                }
+                withContext(NonCancellable) { stopTunnelAndInvalidate() }
+                // Still this assessment's tunnel to stop (until the next
+                // trial starts or someone else tears it down).
+                myGen = warpAssessmentGen.get()
+            }
+            val chosenEdge = chosen
+            if (keep && chosenEdge != null) {
+                // Remember the edge that actually worked so the next session
+                // skips discovery unless it has stopped answering. The small
+                // write is finished even if the effect is cancelled now so
+                // the badge and the saved hint cannot disagree.
+                withContext(NonCancellable) {
+                    runCatching {
+                        ServiceLocator.settings.setWarpMeta(meta.copy(lastGood = chosenEdge).encode())
+                    }
+                }
+            }
+            // No suspension after this check: a cancelled effect must not
+            // publish a verdict or reload playback under a newer effect.
+            ensureActive()
+            if (toTry.isEmpty()) failureWhy = "no WARP edge candidates"
+            if (keep && chosenEdge != null) {
+                warpUi = WarpUiState(
+                    WarpPhase.CONNECTED,
+                    "direct ${bestDirect.toInt()} → WARP ${warpKbps.toInt()} KB/s · ${chosenEdge.label()}",
+                )
+            } else {
+                val why = failureWhy ?: "WARP edge unreachable"
+                warpUi = WarpUiState(
+                    WarpPhase.NOT_CONNECTED,
+                    "WARP not used: $why - tap / OK to retry",
+                )
+            }
+            val verdict = if (keep) "keep ${chosenEdge?.label()}" else "stop ($failureWhy)"
             Log.i("VegaWarp", "slow everywhere: $dnsText; $verdict")
             DiagLog.noteWarp(
                 ctx,
                 "slow everywhere: $dnsText\n" +
+                    "preflight: $verifiedCount verified of $probes candidates" +
+                    (if (preflight.verified.isEmpty()) "" else
+                        " [" + preflight.verified.joinToString(", ") { it.label() } + "]") +
+                    (preflight.failed?.let { " ($it)" } ?: "") + "\n" +
+                    "tried: ${triedLabels.ifBlank { "none" }} (attempts=$attempts)\n" +
+                    "active endpoint: ${WarpSession.activeEndpoint ?: "none"}\n" +
+                    "rejected: ${rejections.joinToString(" | ").ifBlank { "none" }}\n" +
                     "direct best: $bestDirect KB/s\n" +
                     "warp: $warpKbps KB/s\n" +
-                    "trace: ${trace?.replace('\n', ' ')?.take(160) ?: "unavailable"}\n" +
+                    "trace: ${trace?.replace('\n', ' ')?.take(160) ?: ("unavailable" + (traceError?.let { " ($it)" } ?: ""))}\n" +
+                    "probe error: ${probeError ?: "none"}\n" +
+                    "start error: ${startErrors.ifBlank { "none" }}\n" +
                     "decision: $verdict",
             )
         } finally {
             // Cancelled or rejected: never leave a tunnel behind, and drop
-            // sockets that were opened through it.
-            if (!keep) {
-                withContext(NonCancellable) { stopTunnelAndInvalidate() }
-            }
+            // sockets that were opened through it. A newer assessment (link
+            // switch, WARP toggled) owns the tunnel by now: leave it alone.
+            if (!keep) stopTunnelIfCurrent(myGen)
         }
         // Settled and, if rejected, already torn down: now it is safe to
         // rebuild playback on the chosen path without racing the VPN state.

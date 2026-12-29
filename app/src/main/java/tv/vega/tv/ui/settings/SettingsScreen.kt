@@ -48,6 +48,7 @@ import tv.vega.tv.data.net.ProxyStatus
 import tv.vega.tv.data.settings.ProxyPref
 import tv.vega.tv.data.settings.SubtitleStyle
 import tv.vega.tv.data.warp.WarpApi
+import tv.vega.tv.data.warp.WarpMeta
 import tv.vega.tv.data.update.ApkUpdater
 import tv.vega.tv.data.update.ReleaseInfo
 import tv.vega.tv.data.update.UpdateApi
@@ -74,6 +75,8 @@ fun SettingsScreen(onBack: () -> Unit) {
     val proxy by ServiceLocator.settings.proxy
         .collectAsStateWithLifecycle(initialValue = ProxyPref())
     val warpConfig by ServiceLocator.settings.warpConfig
+        .collectAsStateWithLifecycle(initialValue = "")
+    val warpMeta by ServiceLocator.settings.warpMeta
         .collectAsStateWithLifecycle(initialValue = "")
     val warpAuto by ServiceLocator.settings.warpAuto
         .collectAsStateWithLifecycle(initialValue = true)
@@ -428,11 +431,23 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
             Spacer(Modifier.height(12.dp))
             Text("In-app WARP tunnel (player)", style = MaterialTheme.typography.titleMedium)
+            val savedMeta = remember(warpMeta) { WarpMeta.decode(warpMeta) }
             Text(
                 if (warpConfig.isBlank()) {
                     "Built into this app (WireGuard VPN), no extra app needed. Registering creates a free WARP device. The player only tries WARP when the stream is slow through every DNS resolver; it then keeps WARP only if the stream is measurably faster through it. Only this app's traffic uses it."
                 } else {
-                    "Configured. The player only connects WARP when the stream is slow through every DNS resolver, proves it works, and keeps it only if the stream is faster. The badge in the player always shows its state (press OK on it to retry after a failure); nothing else on the TV is routed."
+                    "Configured. The player only connects WARP when the stream is slow through every DNS resolver, finds a Cloudflare edge that answers, proves it works, and keeps it only if the stream is faster. The badge in the player always shows its state (press OK on it to retry after a failure); nothing else on the TV is routed. " +
+                        when {
+                            savedMeta.registered.isEmpty() && savedMeta.lastGood == null ->
+                                "Re-register once to store Cloudflare's current edge list (optional; well-known edges are still tried)."
+                            else ->
+                                buildList {
+                                    if (savedMeta.registered.isNotEmpty()) {
+                                        add("${savedMeta.registered.size} edge candidates saved")
+                                    }
+                                    savedMeta.lastGood?.let { add("last working edge: ${it.label()}") }
+                                }.joinToString("; ") + "."
+                        }
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -443,8 +458,15 @@ fun SettingsScreen(onBack: () -> Unit) {
                         status = "Registering WARP…"
                         val cfg = withContext(Dispatchers.IO) { WarpApi.register() }
                         if (cfg != null) {
+                            // A re-registration keeps the edge that last
+                            // worked: anycast edges are shared by every WARP
+                            // registration, so the hint stays valid and the
+                            // next session still starts with a quick probe.
+                            val lastGood = savedMeta.lastGood ?: cfg.meta.lastGood
+                            val meta = cfg.meta.copy(lastGood = lastGood)
                             ServiceLocator.settings.setWarpConfig(cfg.toIni())
-                            status = "WARP ready ✓"
+                            ServiceLocator.settings.setWarpMeta(meta.encode())
+                            status = "WARP ready ✓ (${cfg.meta.registered.size} edge candidates saved)"
                         } else {
                             status = "WARP registration failed"
                         }
@@ -454,6 +476,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     Button(onClick = {
                         scope.launch {
                             ServiceLocator.settings.setWarpConfig("")
+                            ServiceLocator.settings.setWarpMeta("")
                             status = "WARP removed"
                         }
                     }) { Text("Remove") }

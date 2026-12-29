@@ -13,8 +13,8 @@ android {
         applicationId = "tv.vega.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 34
-        versionName = "1.2.22"
+        versionCode = 35
+        versionName = "1.2.23"
     }
 
     buildTypes {
@@ -27,6 +27,10 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        // The WireGuard tunnel library uses java.util.Optional / java.time.Instant
+        // in its config classes. Without library desugaring those do not exist
+        // below API 24/26, so WARP would crash on Android 5-8 TVs (minSdk 21).
+        isCoreLibraryDesugaringEnabled = true
     }
     kotlinOptions {
         jvmTarget = "17"
@@ -41,6 +45,11 @@ android {
 }
 
 dependencies {
+    // Backports java.util.Optional / java.time.* (used by WireGuard's
+    // com.wireguard.config classes) to API 21-25. Version recommended by the
+    // WireGuard tunnel library's README.
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.3")
+
     val composeBom = platform("androidx.compose:compose-bom:2024.09.02")
     implementation(composeBom)
 

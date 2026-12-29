@@ -32,6 +32,7 @@ class AppSettings(private val context: Context) {
     private val proxyHost = stringPreferencesKey("proxy_host")
     private val proxyPort = stringPreferencesKey("proxy_port")
     private val warpConfigKey = stringPreferencesKey("warp_config")
+    private val warpMetaKey = stringPreferencesKey("warp_endpoint_meta")
     private val warpAutoKey = booleanPreferencesKey("warp_auto")
 
     val useExternalPlayer: Flow<Boolean> =
@@ -66,6 +67,10 @@ class AppSettings(private val context: Context) {
     /** WireGuard profile for WARP; blank until the user sets it up. */
     val warpConfig: Flow<String> =
         context.settingsStore.data.map { it[warpConfigKey].orEmpty() }
+
+    /** Registered WARP edge candidates + last working edge, encoded by WarpMeta. */
+    val warpMeta: Flow<String> =
+        context.settingsStore.data.map { it[warpMetaKey].orEmpty() }
 
     /** Let the player compare WARP against the default path. On by default. */
     val warpAuto: Flow<Boolean> =
@@ -171,6 +176,10 @@ class AppSettings(private val context: Context) {
 
     suspend fun setWarpConfig(v: String) {
         context.settingsStore.edit { it[warpConfigKey] = v.trim() }
+    }
+
+    suspend fun setWarpMeta(v: String) {
+        context.settingsStore.edit { it[warpMetaKey] = v.trim() }
     }
 
     suspend fun setWarpAuto(v: Boolean) {
